@@ -173,7 +173,7 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     // ceiling bounds how much of a body may be buffered.
     serialize: async (entry, ctx) => {
       const event = ctx.args[0] as HTTPEvent;
-      const value = await serializeResponse(config, entry, _opts.storage, event);
+      const value = await serializeResponse(config, entry, _opts.storage, event, ctx.status);
       // Read the handler's own headers: a synthesized `max-age=0` is not an opt-out.
       if (forbidsSharedCaching((entry.value as Response).headers)) {
         producers.set(value, event);
