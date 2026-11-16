@@ -35,9 +35,10 @@ const nullBodyStatuses: ReadonlySet<number> = /* @__PURE__ */ new Set([204, 205,
 /**
  * One `cachedHandler` call, passed to the cached resolver after its event. `serialize` sees the
  * arguments of the call that runs the handler, so only that call is handed the handler's
- * `Server-Timing`: its metrics describe that request and are never stored.
+ * `Server-Timing`: its metrics describe that request and are never stored. `transform` records
+ * how each call was served.
  */
-export type HandlerCall = { timing?: string };
+export type HandlerCall = { timing?: string; status?: CacheStatus };
 
 // Deduplicated callers share this single body read.
 export async function serializeResponse<E extends HTTPEvent>(
@@ -139,6 +140,7 @@ async function streamBody<E extends HTTPEvent>(
   listener({
     body: sink.body,
     init: { status: res.status, statusText: res.statusText, headers },
+    status,
   });
 
   const reader = res.body!.getReader();

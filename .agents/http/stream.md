@@ -45,7 +45,8 @@ hands over the decision where it is already made: `serialize` receives `{ args, 
 `status` is the leader's, computed **before** the resolver started and already "must match the
 serve decision below". Anything but `"stale"` means this caller is waiting on this resolution, so
 `entry.ts` gets the gate and the `x-cache` value from one field — `transform` never runs for a
-streamed caller, so the status header is stamped in `streamBody`.
+streamed caller, so the status header is stamped in `streamBody`, and the same status reaches the
+serve path's trace payload in `StreamedResponse.status`.
 The same field decides whether the caller is handed the handler's `Server-Timing` on the
 buffered path (`.agents/http/response.md`).
 
