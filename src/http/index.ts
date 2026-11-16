@@ -15,13 +15,14 @@ import { resolveStorage } from "../storage.ts";
 import { requiresRevalidation } from "./cache-control.ts";
 import { integrityOpts, resolveHandlerConfig } from "./config.ts";
 import { defaultHandleCacheHeaders, notModifiedHeaders, readConditions } from "./conditional.ts";
-import { deserializeEntry, serializeResponse, takeServerTiming } from "./entry.ts";
+import { deserializeEntry, serializeResponse } from "./entry.ts";
 import { cacheableMethods, methodKey, resolveKey } from "./key.ts";
 import { isBypassedMethod, narrowRequest, resolveBypass } from "./request.ts";
 import { closeStreamChannel, openStreamChannel } from "./stream.ts";
-import { forbidsSharedCaching, isCacheableStatus, validateEntry } from "./validate.ts";
+import { forbidsSharedCaching, isCacheableStatus, serverTimingHeader, validateEntry } from "./validate.ts";
 
 import type { InternalCacheOptions } from "../cache.ts";
+import type { HandlerCall } from "./entry.ts";
 import type {
   HTTPEvent,
   EventHandler,
@@ -172,11 +173,10 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     // that precedes it has already resolved `_opts.storage`, whose declared per-entry
     // ceiling bounds how much of a body may be buffered.
     serialize: async (entry, ctx) => {
-      const event = ctx.args[0] as HTTPEvent;
-      const value = await serializeResponse(config, entry, _opts.storage, event, ctx.status);
+      const value = await serializeResponse(config, entry, _opts.storage, ctx);
       // Read the handler's own headers: a synthesized `max-age=0` is not an opt-out.
       if (forbidsSharedCaching((entry.value as Response).headers)) {
-        producers.set(value, event);
+        producers.set(value, ctx.args[0] as HTTPEvent);
       }
       return value;
     },
@@ -185,6 +185,9 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     payload: "value.body",
     // `cachedHandler` answers bypassed requests itself, so this resolver never sees one.
     shouldBypassCache: undefined,
+    // The hook is declared over the event alone: never hand it the internal `HandlerCall`.
+    shouldInvalidateCache:
+      opts.shouldInvalidateCache && ((event: E) => opts.shouldInvalidateCache!(event)),
     getKey: async (event: HTTPEvent) =>
       methodKey(await resolveKey(config, event), event.req.method),
     // Validate the serialized shape on both writes and reads.
@@ -200,11 +203,11 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     return toResponse(rawValue, event as E);
   };
 
-  const cachedFn = cachedFunction<Response>(resolver, _opts);
+  const cachedFn = cachedFunction<Response, [HTTPEvent, HandlerCall]>(resolver, _opts);
 
   // Resolves like a miss, but shares and stores nothing: every call has its own key.
   let unsharedCalls = 0;
-  const unsharedFn = cachedFunction<Response>(resolver, {
+  const unsharedFn = cachedFunction<Response, [HTTPEvent, HandlerCall]>(resolver, {
     ..._opts,
     storage: { get: () => null, set: () => {} },
     getKey: () => String(unsharedCalls++),
@@ -252,11 +255,12 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     }
 
     let response: ResponseCacheEntry;
-    let timing: string | undefined;
     // Register interest before the resolution starts. `serialize` hands the live body back
     // through this channel when this request is the one waiting on that resolution.
     const streaming = opts.stream ? openStreamChannel(event) : undefined;
-    const settled = cachedFn(event) as Promise<unknown> as Promise<ResponseCacheEntry>;
+    // Only `serialize` writes here, and only for the call that runs the handler.
+    const call: HandlerCall = {};
+    const settled = cachedFn(event, call) as Promise<unknown> as Promise<ResponseCacheEntry>;
     try {
       if (streaming) {
         // Whichever comes first: the live body, or a resolution that never offered one.
@@ -282,10 +286,7 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
             event.req.waitUntil?.(fill);
           }
           // No conditional handling: a streamed response has no validator to compare.
-          return createResponse(
-            streamed.body,
-            withServerTiming(streamed.init, takeServerTiming(event)),
-          );
+          return createResponse(streamed.body, streamed.init);
         }
       }
       response = (await settled)!;
@@ -294,7 +295,7 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
       if (producer && producer !== event) {
         // Nothing reads this channel anymore, so the body must be buffered.
         closeStreamChannel(event);
-        response = (await unsharedFn(event)) as unknown as ResponseCacheEntry;
+        response = (await unsharedFn(event, call)) as unknown as ResponseCacheEntry;
       }
     } catch (error) {
       if (error instanceof ResponseTooLargeError) {
@@ -321,7 +322,6 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
       }
       return toResponse(await handler(event), event);
     } finally {
-      timing = takeServerTiming(event);
       // Stop listening once this request is served another way. A published stream nothing
       // reads would queue the whole body. Taking the listener already closed the channel,
       // so this is a no-op on the streamed path.
@@ -344,17 +344,21 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
         maxAge: opts.maxAge,
       })
     ) {
-      return createResponse(
-        null,
-        withServerTiming(
-          { status: 304, headers: notModifiedHeaders(response.headers, statusHeader) },
-          timing,
-        ),
-      );
+      return createResponse(null, {
+        status: 304,
+        headers: notModifiedHeaders(response.headers, statusHeader),
+      });
     }
 
     const { body, init } = deserializeEntry(response);
-    return createResponse(body, withServerTiming(init, timing));
+    if (call.timing !== undefined) {
+      // A copy of the record: `init.headers` can be the stored entry's own.
+      init.headers = {
+        ...(init.headers as Record<string, string>),
+        [serverTimingHeader]: call.timing,
+      };
+    }
+    return createResponse(body, init);
   };
 
   // Resource-level operations include every cacheable method variant.
@@ -398,14 +402,4 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
   };
 
   return revalidate;
-}
-
-// Copy the headers: `init` can share the stored entry's headers.
-function withServerTiming(init: ResponseInit, timing: string | undefined): ResponseInit {
-  if (timing === undefined) {
-    return init;
-  }
-  const headers = new Headers(init.headers);
-  headers.append("server-timing", timing);
-  return { ...init, headers };
 }
