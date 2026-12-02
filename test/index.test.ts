@@ -2024,11 +2024,12 @@ describe("synthesized Cache-Control lifetimes", () => {
     ).toBe("max-age=5, s-maxage=5, stale-while-revalidate=120");
   });
 
-  it("advertises a per-entry staleMaxAge of 0 as stale-while-revalidate=0", async () => {
-    // A zero window is a real window ("never serve this stale"), and `cache.ts` honors it as
-    // one — so it is advertised, exactly as a zero `maxAge` is.
+  it("omits stale-while-revalidate for a per-entry staleMaxAge of 0", async () => {
+    // #83: `stale-while-revalidate=0` grants the same nothing that sending no directive does —
+    // a closed stale window is the default state, so advertising it adds no permission. A
+    // zero `maxAge` differs: it actively disables freshness reuse, so it stays advertised.
     expect(await advertised({ maxAge: 60, swr: true, getMaxAge: () => ({ staleMaxAge: 0 }) })).toBe(
-      "max-age=60, s-maxage=60, stale-while-revalidate=0",
+      "max-age=60, s-maxage=60",
     );
   });
 
@@ -2118,6 +2119,153 @@ describe("synthesized Cache-Control lifetimes", () => {
     expect(
       await advertised({ maxAge: 60, swr: true, getMaxAge: () => 5, sendCacheControl: false }),
     ).toBeNull();
+  });
+
+  it("omits the directive for a static staleMaxAge of 0, not only a per-entry one", async () => {
+    expect(await advertised({ maxAge: 60, swr: true, staleMaxAge: 0 })).toBe(
+      "max-age=60, s-maxage=60",
+    );
+  });
+
+  it("passes the enforced lifetimes to a sendCacheControl function once per fill", async () => {
+    const path = uniquePath();
+    const infos: unknown[] = [];
+    const handler = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 60,
+      swr: true,
+      staleMaxAge: 120,
+      sendCacheControl: (info) => {
+        infos.push(info);
+        return info.default;
+      },
+    });
+
+    const r1 = (await handler(makeEvent(path))) as Response;
+    const r2 = (await handler(makeEvent(path))) as Response;
+
+    // The enforced lifetimes — per-entry values win over static options — plus the response
+    // status and the exact header ocache would have sent. Synthesis happens while storing,
+    // so a second call served from cache replays the stored headers and never runs the hook.
+    expect(infos).toEqual([
+      {
+        maxAge: 60,
+        staleMaxAge: 120,
+        swr: true,
+        status: 200,
+        default: "max-age=60, s-maxage=60, stale-while-revalidate=120",
+      },
+    ]);
+    expect(r1.headers.get("cache-control")).toBe(
+      "max-age=60, s-maxage=60, stale-while-revalidate=120",
+    );
+    expect(r2.headers.get("cache-control")).toBe(
+      "max-age=60, s-maxage=60, stale-while-revalidate=120",
+    );
+  });
+
+  it("passes per-entry getMaxAge lifetimes to a sendCacheControl function, not the static options", async () => {
+    const path = uniquePath();
+    const infos: unknown[] = [];
+    const handler = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 60,
+      swr: true,
+      staleMaxAge: 120,
+      getMaxAge: () => ({ maxAge: 30, staleMaxAge: 45 }),
+      sendCacheControl: (info) => {
+        infos.push(info);
+        return info.default;
+      },
+    });
+
+    await handler(makeEvent(path));
+    expect(infos).toEqual([
+      {
+        maxAge: 30,
+        staleMaxAge: 45,
+        swr: true,
+        status: 200,
+        default: "max-age=30, s-maxage=30, stale-while-revalidate=45",
+      },
+    ]);
+  });
+
+  it("replaces the synthesized cache-control with a sendCacheControl string", async () => {
+    // The #83 resolution: no single Cache-Control shape is right on every CDN. This caller
+    // drops `s-maxage` so their edge honors `stale-while-revalidate` (RFC 9111 §5.2.2.4
+    // makes the directive inert while `s-maxage` is present).
+    const path = uniquePath();
+    const handler = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 60,
+      swr: true,
+      staleMaxAge: 120,
+      sendCacheControl: ({ maxAge, staleMaxAge }) =>
+        `max-age=${maxAge}, stale-while-revalidate=${staleMaxAge}`,
+    });
+
+    const res = (await handler(makeEvent(path))) as Response;
+    expect(res.headers.get("cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+  });
+
+  it("sets every header from a sendCacheControl record", async () => {
+    // The record form covers RFC 9213 targeted headers: one policy for browsers, another
+    // for the CDN, both built from the enforced lifetimes.
+    const path = uniquePath();
+    const handler = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 60,
+      swr: true,
+      staleMaxAge: 120,
+      sendCacheControl: ({ maxAge, staleMaxAge }) => ({
+        "cache-control": "public, max-age=0, must-revalidate",
+        "cdn-cache-control": `max-age=${maxAge}, stale-while-revalidate=${staleMaxAge}`,
+      }),
+    });
+
+    const res = (await handler(makeEvent(path))) as Response;
+    expect(res.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    expect(res.headers.get("cdn-cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+  });
+
+  it("keeps the default cache-control when a sendCacheControl function returns nothing", async () => {
+    expect(await advertised({ maxAge: 60, sendCacheControl: () => undefined })).toBe("max-age=60");
+  });
+
+  it("does not run a sendCacheControl function when the handler sets Cache-Control", async () => {
+    const path = uniquePath();
+    let hookCalls = 0;
+    const handler = defineCachedHandler(
+      () => new Response("ok", { headers: { "cache-control": "public, max-age=600" } }),
+      {
+        maxAge: 60,
+        sendCacheControl: () => {
+          hookCalls++;
+          return "max-age=1";
+        },
+      },
+    );
+
+    const res = (await handler(makeEvent(path))) as Response;
+    // The hook customizes ocache's synthesis; a handler that already set the header did
+    // the customizing itself.
+    expect(hookCalls).toBe(0);
+    expect(res.headers.get("cache-control")).toBe("public, max-age=600");
+  });
+
+  it("does not run a sendCacheControl function for a response ocache does not store", async () => {
+    const path = uniquePath();
+    let hookCalls = 0;
+    const handler = defineCachedHandler(() => new Response("boom", { status: 500 }), {
+      maxAge: 60,
+      sendCacheControl: () => {
+        hookCalls++;
+        return "max-age=1";
+      },
+    });
+
+    const res = (await handler(makeEvent(path))) as Response;
+    // Synthesis keeps the storage predicates: a response that is never stored must not
+    // advertise a lifetime, whatever the hook would have returned.
+    expect(hookCalls).toBe(0);
+    expect(res.headers.get("cache-control")).toBeNull();
   });
 });
 
@@ -7437,7 +7585,7 @@ describe("defineCachedHandler", () => {
     expect(res.headers.get("cache-control")).toBe("max-age=0, s-maxage=0");
   });
 
-  it("sets stale-while-revalidate=0 when swr with staleMaxAge: 0", async () => {
+  it("omits stale-while-revalidate when swr with staleMaxAge: 0", async () => {
     const path = uniquePath();
     const handler = defineCachedHandler(() => new Response("ok"), {
       maxAge: 60,
@@ -7446,9 +7594,11 @@ describe("defineCachedHandler", () => {
     });
 
     const res = (await handler(makeEvent(path))) as Response;
+    // #83: a closed stale window is the default state — `stale-while-revalidate=0`
+    // grants exactly the same nothing that no directive does, so it is omitted.
     const cc = res.headers.get("cache-control")!;
     expect(cc).toContain("s-maxage=60");
-    expect(cc).toContain("stale-while-revalidate=0");
+    expect(cc).not.toContain("stale-while-revalidate");
   });
 
   it("sets max-age=0 when maxAge: 0 and no swr (same rule as the swr branch)", async () => {

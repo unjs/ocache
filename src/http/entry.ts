@@ -210,12 +210,34 @@ function buildHeaders<E extends HTTPEvent>(
         cacheControl.push(`s-maxage=${maxAge}`);
       }
     }
-    // Omit stale-while-revalidate when the stale window is unbounded.
-    if (opts.swr && staleMaxAge != null) {
+    // Omit stale-while-revalidate when the stale window is unbounded, and when it is
+    // closed: `stale-while-revalidate=0` grants the same nothing that no directive does.
+    if (opts.swr && staleMaxAge != null && staleMaxAge > 0) {
       cacheControl.push(`stale-while-revalidate=${staleMaxAge}`);
     }
-    if (cacheControl.length > 0) {
-      headers.set("cache-control", cacheControl.join(", "));
+    const synthesized = cacheControl.length > 0 ? cacheControl.join(", ") : undefined;
+
+    // A `sendCacheControl` function replaces the synthesis: a string is the `Cache-Control`
+    // value, a record sets each response header it names, and anything else keeps the default.
+    const custom =
+      typeof opts.sendCacheControl === "function" &&
+      opts.sendCacheControl({
+        maxAge,
+        staleMaxAge,
+        swr: opts.swr === true,
+        status: res.status,
+        default: synthesized,
+      });
+    if (typeof custom === "string") {
+      headers.set("cache-control", custom);
+    } else if (custom) {
+      for (const [name, value] of Object.entries(custom)) {
+        if (value != null) {
+          headers.set(name, value);
+        }
+      }
+    } else if (synthesized !== undefined) {
+      headers.set("cache-control", synthesized);
     }
   }
 

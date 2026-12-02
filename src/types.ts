@@ -327,8 +327,24 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    * Set to `false` to suppress ocache's synthesized downstream freshness lifetime.
    * This does not emit `no-store` or prevent downstream storage.
    * Explicit handler Cache-Control headers remain unchanged.
+   *
+   * Set to a function to customize the synthesized header instead of suppressing it.
+   * It receives the lifetimes ocache enforces for the entry (`maxAge`, `staleMaxAge`,
+   * `swr`), the response `status`, and the `default` `Cache-Control` ocache would send,
+   * and returns a replacement `Cache-Control` string, a record of response headers, or
+   * nothing to keep the default. It runs only where ocache synthesizes a header: a
+   * cacheable response whose handler set no `Cache-Control`.
+   *
+   * @example
+   * ```ts
+   * // A CDN that serves stale only without `s-maxage` (RFC 9111 §5.2.2.4):
+   * sendCacheControl: ({ maxAge, staleMaxAge }) =>
+   *   `max-age=${maxAge}, stale-while-revalidate=${staleMaxAge}`,
+   * ```
    */
-  sendCacheControl?: boolean;
+  sendCacheControl?:
+    | boolean
+    | ((info: SendCacheControlInfo) => string | Record<string, string> | undefined);
 
   /**
    * Cache-status response header.
@@ -402,4 +418,35 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    * ```
    */
   shouldCache?: (entry: ResponseCacheEntry) => boolean | Promise<boolean>;
+}
+
+/**
+ * Info passed to a `sendCacheControl` function.
+ */
+export interface SendCacheControlInfo {
+  /**
+   * Enforced fresh lifetime in seconds, or `undefined` when the entry has none.
+   *
+   * A per-entry value from `getMaxAge` wins over the static `maxAge` option — the same
+   * precedence ocache applies to the freshness check and the storage TTL.
+   */
+  maxAge: number | undefined;
+  /**
+   * Enforced stale lifetime in seconds.
+   *
+   * `undefined` means the stale window is unbounded: `swr` without `staleMaxAge`.
+   */
+  staleMaxAge: number | undefined;
+  /** Whether the entry may be served stale while revalidating (`swr`). */
+  swr: boolean;
+  /** Status of the response the header describes. */
+  status: number;
+  /**
+   * `Cache-Control` ocache would synthesize, or `undefined` when it would send none.
+   *
+   * Return it to keep the default, a replacement string, or a record setting each
+   * response header by name — e.g. `CDN-Cache-Control` alongside `Cache-Control`
+   * (RFC 9213).
+   */
+  default: string | undefined;
 }
