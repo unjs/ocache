@@ -2210,19 +2210,115 @@ describe("synthesized Cache-Control lifetimes", () => {
     // The record form covers RFC 9213 targeted headers: one policy for browsers, another
     // for the CDN, both built from the enforced lifetimes.
     const path = uniquePath();
-    const handler = defineCachedHandler(() => new Response("ok"), {
-      maxAge: 60,
-      swr: true,
-      staleMaxAge: 120,
-      sendCacheControl: ({ maxAge, staleMaxAge }) => ({
-        "cache-control": "public, max-age=0, must-revalidate",
-        "cdn-cache-control": `max-age=${maxAge}, stale-while-revalidate=${staleMaxAge}`,
-      }),
-    });
+    let fills = 0;
+    const handler = defineCachedHandler(
+      () => {
+        fills++;
+        return new Response("ok");
+      },
+      {
+        maxAge: 60,
+        swr: true,
+        staleMaxAge: 120,
+        sendCacheControl: ({ maxAge, staleMaxAge }) => ({
+          "cache-control": "public, max-age=0, must-revalidate",
+          "cdn-cache-control": `max-age=${maxAge}, stale-while-revalidate=${staleMaxAge}`,
+        }),
+      },
+    );
 
     const res = (await handler(makeEvent(path))) as Response;
     expect(res.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
     expect(res.headers.get("cdn-cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+
+    // The stored `cache-control` is a downstream policy, so its zero shared lifetime
+    // must not reject the entry: the second request is served from cache with the
+    // same headers.
+    const hit = (await handler(makeEvent(path))) as Response;
+    expect(fills).toBe(1);
+    expect(hit.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+    expect(hit.headers.get("cdn-cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+  });
+
+  it("stores an entry a sendCacheControl string opts the CDN out of", async () => {
+    // The same separation for the string form: `max-age=0` addresses the CDN, and the
+    // entry is still stored with the lifetime the options enforce.
+    const path = uniquePath();
+    let fills = 0;
+    const handler = defineCachedHandler(
+      () => {
+        fills++;
+        return new Response("ok");
+      },
+      { maxAge: 60, sendCacheControl: () => "public, max-age=0, must-revalidate" },
+    );
+
+    await handler(makeEvent(path));
+    const hit = (await handler(makeEvent(path))) as Response;
+    expect(fills).toBe(1);
+    expect(hit.headers.get("cache-control")).toBe("public, max-age=0, must-revalidate");
+  });
+
+  it("still refuses to store a handler opt-out when a sendCacheControl function is configured", async () => {
+    // The hook replaces only what ocache synthesizes: an opt-out the handler set itself
+    // keeps rejecting storage.
+    const path = uniquePath();
+    let fills = 0;
+    const handler = defineCachedHandler(
+      () => {
+        fills++;
+        return new Response("ok", { headers: { "cache-control": "no-store" } });
+      },
+      { maxAge: 60, sendCacheControl: () => "max-age=1" },
+    );
+
+    await handler(makeEvent(path));
+    await handler(makeEvent(path));
+    expect(fills).toBe(2);
+  });
+
+  it("reports the effective swr to a sendCacheControl function, not the option", async () => {
+    // `staleMaxAge: 0` closes the stale window — foreground revalidation only — so the
+    // hook is told `swr: false` whatever the option says, per-entry and static alike.
+    const infos: unknown[] = [];
+    const perEntry = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 60,
+      swr: true,
+      getMaxAge: () => ({ staleMaxAge: 0 }),
+      sendCacheControl: (info) => {
+        infos.push(info);
+        return info.default;
+      },
+    });
+    await perEntry(makeEvent(uniquePath()));
+
+    const staticZero = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 60,
+      swr: true,
+      staleMaxAge: 0,
+      sendCacheControl: (info) => {
+        infos.push(info);
+        return info.default;
+      },
+    });
+    await staticZero(makeEvent(uniquePath()));
+
+    expect(infos).toEqual([
+      {
+        maxAge: 60,
+        staleMaxAge: 0,
+        swr: false,
+        status: 200,
+        default: "max-age=60, s-maxage=60",
+      },
+      {
+        maxAge: 60,
+        staleMaxAge: 0,
+        swr: false,
+        status: 200,
+        default: "max-age=60, s-maxage=60",
+      },
+    ]);
   });
 
   it("keeps the default cache-control when a sendCacheControl function returns nothing", async () => {
@@ -10194,6 +10290,39 @@ describe("streaming responses (opt-in)", () => {
     expect(await hit.text()).toBe("hello world");
     expect(hit.headers.get("x-cache")).toBe("HIT");
     expect(calls).toBe(1);
+  });
+
+  it("runs a sendCacheControl function once for a streamed fill", async () => {
+    // The streamed caller and the stored entry share one hook result, so a stateful
+    // hook cannot advertise one policy while storing another, and the stored entry
+    // replays exactly what the streaming caller received.
+    const path = uniquePath();
+    const origin = controlledStream();
+    const tasks = backgroundTasks();
+    const infos: unknown[] = [];
+    const handler = defineCachedHandler(() => new Response(origin.stream), {
+      maxAge: 60,
+      swr: true,
+      staleMaxAge: 120,
+      stream: true,
+      waitUntil: tasks.waitUntil,
+      sendCacheControl: (info) => {
+        infos.push(info);
+        return info.default?.replace(/, s-maxage=\d+/, "");
+      },
+    });
+
+    const streamed = (await handler(makeEvent(path))) as Response;
+    expect(streamed.headers.get("cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+    origin.push("hello");
+    origin.close();
+    await tasks.settle();
+
+    expect(infos).toHaveLength(1);
+    const hit = (await handler(makeEvent(path))) as Response;
+    expect(await hit.text()).toBe("hello");
+    expect(hit.headers.get("cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+    expect(hit.headers.get("x-cache")).toBe("HIT");
   });
 
   it("stamps the cache status but synthesizes no etag on the streamed response", async () => {

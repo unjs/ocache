@@ -247,6 +247,14 @@ export interface ResponseCacheEntry {
   body: string | Uint8Array | undefined;
   /** Marks a base64-encoded binary {@link body}. */
   base64?: boolean;
+  /**
+   * Marks a `cache-control` written by a `sendCacheControl` function.
+   *
+   * The stored value addresses downstream caches, so validation never reads it as an
+   * origin storage decision. Handler-set headers never set this marker, so their
+   * opt-outs keep rejecting storage.
+   */
+  downstreamCacheControl?: true;
 }
 
 /**
@@ -330,16 +338,18 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    *
    * Set to a function to customize the synthesized header instead of suppressing it.
    * It receives the lifetimes ocache enforces for the entry (`maxAge`, `staleMaxAge`,
-   * `swr`), the response `status`, and the `default` `Cache-Control` ocache would send,
-   * and returns a replacement `Cache-Control` string, a record of response headers, or
-   * nothing to keep the default. It runs only where ocache synthesizes a header: a
-   * cacheable response whose handler set no `Cache-Control`.
+   * `swr` — which reports the effective stale window), the response `status`, and the
+   * `default` `Cache-Control` ocache would send, and returns a replacement
+   * `Cache-Control` string, a record of response headers, or nothing to keep the
+   * default. It runs only where ocache synthesizes a header: a cacheable response
+   * whose handler set no `Cache-Control`. The replacement is a downstream policy:
+   * it never changes whether ocache stores the entry.
    *
    * @example
    * ```ts
-   * // A CDN that serves stale only without `s-maxage` (RFC 9111 §5.2.2.4):
-   * sendCacheControl: ({ maxAge, staleMaxAge }) =>
-   *   `max-age=${maxAge}, stale-while-revalidate=${staleMaxAge}`,
+   * // A CDN that serves stale only without `s-maxage` (RFC 9111 §4.2.4): keep the
+   * // default shape, minus `s-maxage`, so `stale-while-revalidate` is honored.
+   * sendCacheControl: (info) => info.default?.replace(/, s-maxage=\d+/, ""),
    * ```
    */
   sendCacheControl?:
@@ -437,7 +447,12 @@ export interface SendCacheControlInfo {
    * `undefined` means the stale window is unbounded: `swr` without `staleMaxAge`.
    */
   staleMaxAge: number | undefined;
-  /** Whether the entry may be served stale while revalidating (`swr`). */
+  /**
+   * Whether ocache serves this entry stale while revalidating.
+   *
+   * `swr` with an open stale window. A `staleMaxAge` of `0` closes the window and
+   * requires foreground revalidation, so this reports `false` even with `swr: true`.
+   */
   swr: boolean;
   /** Status of the response the header describes. */
   status: number;
