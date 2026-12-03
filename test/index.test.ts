@@ -10325,6 +10325,42 @@ describe("streaming responses (opt-in)", () => {
     expect(hit.headers.get("x-cache")).toBe("HIT");
   });
 
+  it("never stores a header a downstream createResponse added to the streamed response", async () => {
+    // A `createResponse` hook receives the streamed response's own `init.headers` — the same
+    // instance the fill was about to store — and may compress the streamed body and stamp
+    // `content-encoding: gzip` on it. The buffered body is the uncompressed one, so storing
+    // the stamp would label plain bytes as gzip for every later hit.
+    const path = uniquePath();
+    const origin = controlledStream();
+    const tasks = backgroundTasks();
+    let streaming = true;
+    const handler = defineCachedHandler(() => new Response(origin.stream), {
+      maxAge: 60,
+      stream: true,
+      waitUntil: tasks.waitUntil,
+      createResponse: (body, init) => {
+        if (streaming) {
+          streaming = false;
+          (init.headers as Headers).set("content-encoding", "gzip");
+        }
+        return new Response(body as BodyInit | null, init);
+      },
+    });
+
+    const streamed = (await handler(makeEvent(path))) as Response;
+    // The streaming caller keeps its own stamped copy.
+    expect(streamed.headers.get("content-encoding")).toBe("gzip");
+    origin.push("hello");
+    origin.close();
+    await tasks.settle();
+
+    const hit = (await handler(makeEvent(path))) as Response;
+    expect(await hit.text()).toBe("hello");
+    // The stored entry carries no label a downstream transform added after publication.
+    expect(hit.headers.get("content-encoding")).toBe(null);
+    expect(hit.headers.get("x-cache")).toBe("HIT");
+  });
+
   it("stamps the cache status but synthesizes no etag on the streamed response", async () => {
     const path = uniquePath();
     const origin = controlledStream();

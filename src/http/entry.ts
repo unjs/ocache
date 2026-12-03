@@ -68,7 +68,7 @@ function buildEntry<E extends HTTPEvent>(
   storage: StorageOption | undefined,
   // A streamed fill already built these headers for its streaming caller, so reuse them:
   // a `sendCacheControl` function runs once and the stored policy is exactly the one
-  // that caller received.
+  // that caller received at publication.
   streamed?: { headers: Headers; downstreamCacheControl: boolean },
 ): ResponseCacheEntry {
   // Use byte validity, not Content-Type, to preserve binary data in JSON storage.
@@ -108,8 +108,8 @@ function buildEntry<E extends HTTPEvent>(
   return cacheEntry;
 }
 
-// The streaming caller's headers carry that caller's status; the stored entry must not.
-// Only the stored entry carries the synthesized validator.
+// The snapshot predates the status stamp, so it carries no caller's status; the delete stays
+// as a guard. Only the stored entry carries the synthesized validator.
 function storedStreamedHeaders<E extends HTTPEvent>(
   config: HandlerConfig<E>,
   headers: Headers,
@@ -147,6 +147,11 @@ async function streamBody<E extends HTTPEvent>(
   // carries no `etag` unless the handler set one. Every later hit is served from the stored
   // entry, which does. `transform` never runs for this caller, so stamp the status here.
   const { headers, downstreamCacheControl } = buildHeaders(config, entry, res, undefined);
+  // Snapshot the headers for storage before the status stamp and the listener publish them:
+  // the streaming caller owns its copy from here on, and a downstream mutation of it — e.g. a
+  // `createResponse` compressing the streamed body and stamping `content-encoding: gzip` — must
+  // not label the stored, uncompressed body.
+  const storedHeaders = new Headers(headers);
   if (config.statusHeader) {
     headers.set(config.statusHeader, status.toUpperCase());
   }
@@ -194,10 +199,11 @@ async function streamBody<E extends HTTPEvent>(
     // The caller already has the whole body, so this error carries no passthrough response.
     throw new ResponseTooLargeError(limit!, event);
   }
-  // The stored entry reuses the headers the streaming caller received, so a
-  // `sendCacheControl` function runs once for the whole fill.
+  // The stored entry reuses the pre-publication snapshot, so a `sendCacheControl` function runs
+  // once for the whole fill and the stored policy is exactly the one that caller received at
+  // publication.
   return buildEntry(config, entry, res, concatChunks(chunks, size), storage, {
-    headers,
+    headers: storedHeaders,
     downstreamCacheControl,
   });
 }

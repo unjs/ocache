@@ -341,9 +341,10 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    * `swr` — which reports the effective stale window), the response `status`, and the
    * `default` `Cache-Control` ocache would send, and returns a replacement
    * `Cache-Control` string, a record of response headers, or nothing to keep the
-   * default. It runs only where ocache synthesizes a header: a cacheable response
-   * whose handler set no `Cache-Control`. The replacement is a downstream policy:
-   * it never changes whether ocache stores the entry.
+   * default. A record value of `undefined` sets nothing, so a record can pass
+   * `info.default` straight through. It runs only where ocache synthesizes a header: a
+   * cacheable response whose handler set no `Cache-Control`. The replacement is a
+   * downstream policy: it never changes whether ocache stores the entry.
    *
    * @example
    * ```ts
@@ -354,7 +355,7 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    */
   sendCacheControl?:
     | boolean
-    | ((info: SendCacheControlInfo) => string | Record<string, string> | undefined);
+    | ((info: SendCacheControlInfo) => string | Record<string, string | undefined> | undefined);
 
   /**
    * Cache-status response header.
