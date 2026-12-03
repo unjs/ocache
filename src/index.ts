@@ -33,6 +33,7 @@ export type {
   CacheStatus,
   CacheOptions,
   CachedEventHandlerOptions,
+  SendCacheControlInfo,
   CacheConditions,
   ResponseCacheEntry,
 } from "./types.ts";

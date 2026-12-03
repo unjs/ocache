@@ -66,6 +66,10 @@ function buildEntry<E extends HTTPEvent>(
   res: Response,
   bytes: Uint8Array,
   storage: StorageOption | undefined,
+  // A streamed fill already built these headers for its streaming caller, so reuse them:
+  // a `sendCacheControl` function runs once and the stored policy is exactly the one
+  // that caller received at publication.
+  streamed?: { headers: Headers; downstreamCacheControl: boolean },
 ): ResponseCacheEntry {
   // Use byte validity, not Content-Type, to preserve binary data in JSON storage.
   const text = decodeUtf8(bytes);
@@ -83,7 +87,12 @@ function buildEntry<E extends HTTPEvent>(
       ? `W/"b${hashBytes(bytes)}"`
       : `W/"${hash(text)}"`
     : undefined;
-  const headers = buildHeaders(config, entry, res, etag);
+  const { headers, downstreamCacheControl } = streamed
+    ? {
+        headers: storedStreamedHeaders(config, streamed.headers, etag),
+        downstreamCacheControl: streamed.downstreamCacheControl,
+      }
+    : buildHeaders(config, entry, res, etag);
 
   const cacheEntry: ResponseCacheEntry = {
     status: res.status,
@@ -92,9 +101,28 @@ function buildEntry<E extends HTTPEvent>(
     body,
     // Keep text entries compatible with the original unflagged format.
     ...(base64 && { base64: true }),
+    // The stored `cache-control` addresses downstream caches, not this one.
+    ...(downstreamCacheControl && { downstreamCacheControl: true }),
   };
 
   return cacheEntry;
+}
+
+// The snapshot predates the status stamp, so it carries no caller's status; the delete stays
+// as a guard. Only the stored entry carries the synthesized validator.
+function storedStreamedHeaders<E extends HTTPEvent>(
+  config: HandlerConfig<E>,
+  headers: Headers,
+  etag: string | undefined,
+): Headers {
+  const stored = new Headers(headers);
+  if (config.statusHeader) {
+    stored.delete(config.statusHeader);
+  }
+  if (etag !== undefined && !stored.has("etag")) {
+    stored.set("etag", etag);
+  }
+  return stored;
 }
 
 /**
@@ -118,7 +146,12 @@ async function streamBody<E extends HTTPEvent>(
   // The synthesized validator digests a body that does not exist yet, so a streamed response
   // carries no `etag` unless the handler set one. Every later hit is served from the stored
   // entry, which does. `transform` never runs for this caller, so stamp the status here.
-  const headers = buildHeaders(config, entry, res, undefined);
+  const { headers, downstreamCacheControl } = buildHeaders(config, entry, res, undefined);
+  // Snapshot the headers for storage before the status stamp and the listener publish them:
+  // the streaming caller owns its copy from here on, and a downstream mutation of it — e.g. a
+  // `createResponse` compressing the streamed body and stamping `content-encoding: gzip` — must
+  // not label the stored, uncompressed body.
+  const storedHeaders = new Headers(headers);
   if (config.statusHeader) {
     headers.set(config.statusHeader, status.toUpperCase());
   }
@@ -166,7 +199,13 @@ async function streamBody<E extends HTTPEvent>(
     // The caller already has the whole body, so this error carries no passthrough response.
     throw new ResponseTooLargeError(limit!, event);
   }
-  return buildEntry(config, entry, res, concatChunks(chunks, size), storage);
+  // The stored entry reuses the pre-publication snapshot, so a `sendCacheControl` function runs
+  // once for the whole fill and the stored policy is exactly the one that caller received at
+  // publication.
+  return buildEntry(config, entry, res, concatChunks(chunks, size), storage, {
+    headers: storedHeaders,
+    downstreamCacheControl,
+  });
 }
 
 // Synthesize the stored and served headers. The etag is absent for a body still being read
@@ -176,7 +215,7 @@ function buildHeaders<E extends HTTPEvent>(
   entry: CacheEntry<Response>,
   res: Response,
   etag: string | undefined,
-): Headers {
+): { headers: Headers; downstreamCacheControl: boolean } {
   const { opts, varyHeaderNames } = config;
 
   // Copy headers because fetch and redirect responses can have immutable headers.
@@ -191,6 +230,7 @@ function buildHeaders<E extends HTTPEvent>(
 
   // Advertisement must use the same status and Vary predicates as storage validation.
   const declaredVary = headers.get("vary");
+  let downstreamCacheControl = false;
   if (
     opts.sendCacheControl !== false &&
     isCacheableStatus(res.status) &&
@@ -210,12 +250,40 @@ function buildHeaders<E extends HTTPEvent>(
         cacheControl.push(`s-maxage=${maxAge}`);
       }
     }
-    // Omit stale-while-revalidate when the stale window is unbounded.
-    if (opts.swr && staleMaxAge != null) {
+    // Omit stale-while-revalidate when the stale window is unbounded, and when it is
+    // closed: `stale-while-revalidate=0` grants the same nothing that no directive does.
+    if (opts.swr && staleMaxAge != null && staleMaxAge > 0) {
       cacheControl.push(`stale-while-revalidate=${staleMaxAge}`);
     }
-    if (cacheControl.length > 0) {
-      headers.set("cache-control", cacheControl.join(", "));
+    const synthesized = cacheControl.length > 0 ? cacheControl.join(", ") : undefined;
+
+    // A `sendCacheControl` function replaces the synthesis: a string is the `Cache-Control`
+    // value, a record sets each response header it names, and anything else keeps the default.
+    const custom =
+      typeof opts.sendCacheControl === "function" &&
+      opts.sendCacheControl({
+        maxAge,
+        staleMaxAge,
+        // `swr` reports what this entry may do, not the option alone: a `staleMaxAge` of
+        // `0` closes the stale window and requires foreground revalidation.
+        swr: opts.swr === true && staleMaxAge !== 0,
+        status: res.status,
+        default: synthesized,
+      });
+    if (typeof custom === "string") {
+      headers.set("cache-control", custom);
+      downstreamCacheControl = true;
+    } else if (custom) {
+      for (const [name, value] of Object.entries(custom)) {
+        if (value != null) {
+          headers.set(name, value);
+          if (name.toLowerCase() === "cache-control") {
+            downstreamCacheControl = true;
+          }
+        }
+      }
+    } else if (synthesized !== undefined) {
+      headers.set("cache-control", synthesized);
     }
   }
 
@@ -232,7 +300,7 @@ function buildHeaders<E extends HTTPEvent>(
     headers.delete(header);
   }
 
-  return headers;
+  return { headers, downstreamCacheControl };
 }
 
 /**

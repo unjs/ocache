@@ -23,7 +23,7 @@ export async function validateEntry<E extends HTTPEvent>(
   if (!value) {
     return false;
   }
-  if (forbidsSharedCaching(value.headers)) {
+  if (forbidsSharedCaching(value.headers, value.downstreamCacheControl)) {
     return false;
   }
   // Reject variance that this handler cannot represent in its key.
@@ -69,14 +69,25 @@ export async function validateEntry<E extends HTTPEvent>(
  *
  * This includes Cache-Control opt-outs and `Vary: *`.
  * Unkeyed Vary names are a separate key-coverage failure.
+ *
+ * A `downstreamCacheControl` marker means a `sendCacheControl` function wrote the stored
+ * `Cache-Control` as a downstream policy: it addresses the CDN, not this cache, so it
+ * never gates origin storage. Handler-set headers never set the marker, so their
+ * opt-outs keep rejecting.
  */
-function forbidsSharedCaching(headers: ResponseCacheEntry["headers"] | undefined): boolean {
+function forbidsSharedCaching(
+  headers: ResponseCacheEntry["headers"] | undefined,
+  downstreamCacheControl: boolean | undefined,
+): boolean {
   if (!headers) {
     return false;
   }
   const vary = headers.vary;
   if (typeof vary === "string" && hasVaryWildcard(vary)) {
     return true;
+  }
+  if (downstreamCacheControl) {
+    return false;
   }
   return cacheControlForbidsReuse(headers["cache-control"]);
 }
