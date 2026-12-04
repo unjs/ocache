@@ -32,11 +32,6 @@ export function malformedEntryError(): Error {
   return error("MalformedEntryError", "Malformed data read from cache.");
 }
 
-/** An event property could not be replaced; becomes the cause of `NarrowRequestError`. */
-export function readOnlyEventError(property: string): Error {
-  return error("ReadOnlyError", `\`event.${property}\` is read-only.`);
-}
-
 /** A value nests deeper than `serialize` may recurse. */
 export function tooDeepError(maxDepth: number): RangeError {
   return new RangeError(

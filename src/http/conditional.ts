@@ -3,11 +3,10 @@
 import type { HTTPEvent, CacheConditions, ResponseCacheEntry } from "../types.ts";
 
 /**
- * Reads the conditional request headers before narrowing removes them.
+ * Reads the conditional request headers from the client's request.
  *
- * Narrowing forwards only what the key covers, and no key covers a validator, so
- * `event.req` no longer carries these by the time the 304 decision runs. Capture
- * them from the original request and pass them through {@link CacheConditions}.
+ * Narrowing forwards only what the key covers, and no key covers a validator, so the
+ * handler never sees these. Pass them to the 304 decision through {@link CacheConditions}.
  */
 export function readConditions(
   event: HTTPEvent,

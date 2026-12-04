@@ -177,16 +177,14 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     integrity: opts.integrity || hash([handler, integrityOpts(opts)]),
   };
 
+  // `cachedFunction` keys the resolution by the caller's event; only the handler sees the view.
   const cachedFn = cachedFunction<Response>(async (event: HTTPEvent) => {
-    narrowRequest(config, event);
-
-    const rawValue = await handler(event as E);
-    return toResponse(rawValue, event as E);
+    const narrowed = narrowRequest(config, event) as E;
+    return toResponse(await handler(narrowed), narrowed);
   }, _opts);
 
   const cachedHandler: EventHandler<E> = async (event) => {
-    // Read the request validators before the handler runs, because narrowing keeps
-    // only headers the key covers and no key covers a validator.
+    // No key covers a request validator, so the handler's view never carries one.
     const requestConditions = readConditions(event);
 
     if (opts.headersOnly) {

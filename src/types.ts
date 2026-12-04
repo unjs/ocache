@@ -252,9 +252,8 @@ export interface ResponseCacheEntry {
 /**
  * Values passed to the conditional response hook.
  *
- * The request validators are captured before narrowing, because narrowing forwards
- * only headers the cache key covers and no key covers a validator. Read them here
- * rather than from `event.req`, which no longer carries them.
+ * The request validators are captured from the client's request. No cache key covers a
+ * validator, so the handler's narrowed view never carries one; read them here.
  */
 export interface CacheConditions {
   modifiedTime?: Date;

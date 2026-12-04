@@ -6407,13 +6407,6 @@ describe("defineCachedHandler", () => {
     expect(callCount).toBe(2);
   });
 
-  // --- Narrowing that cannot be applied must fail closed ---
-  //
-  // Narrowing rewrites `event.req` (and `event.url` under `allowQuery`) in place. A
-  // framework event that exposes either as a read-only accessor used to log the failure
-  // and run the handler anyway: the handler then read the credentials and excluded query
-  // values that the key does not cover, and the result was stored under — and advertised
-  // for — that key. The request must instead be served exactly as an explicit bypass.
   // The memory-storage ceiling can only refuse an entry that the process has already
   // buffered, decoded, and possibly base64-expanded, so one attacker-selected upstream
   // response could exhaust memory despite a configured budget. `maxBodySize` bounds the
@@ -6448,10 +6441,13 @@ describe("defineCachedHandler", () => {
         { maxAge: 10, maxBodySize: 4096 },
       );
 
-      const res = (await handler(makeEvent(path))) as Response;
+      const event = makeEvent(path);
+      const req = event.req;
+      const res = (await handler(event)) as Response;
 
-      // The caller still receives the complete body...
+      // The caller still receives the complete body, and its own request...
       expect(await res.text()).toBe(body);
+      expect(event.req).toBe(req);
       // ...but serialization never finished, so nothing was synthesized or stored.
       expect(res.headers.has("x-cache")).toBe(false);
       expect(res.headers.has("etag")).toBe(false);
@@ -6727,22 +6723,215 @@ describe("defineCachedHandler", () => {
     });
   });
 
-  describe("an event that cannot be narrowed", () => {
-    /** An event whose `req` is a getter: assigning to it throws in strict mode. */
-    function readonlyReqEvent(path: string, headers: Record<string, string>) {
-      const req = new Request(`http://localhost${path}`, { headers });
-      return Object.defineProperty({} as HTTPEvent, "req", { get: () => req, enumerable: true });
-    }
+  // --- The handler gets a narrowed view; the caller's event is never touched (#122) ---
+  //
+  // Narrowing used to replace `event.req` (and `event.url`) on the caller's event and never
+  // put them back, so code reading the request after a MISS — a logger in a response
+  // hook — lost every unkeyed header, while a HIT kept them.
+  describe("the caller's event", () => {
+    const headers = { "user-agent": "UA-1", authorization: "Bearer alice", cookie: "sid=s1" };
 
-    /** An event with a writable `req` but a getter-only `url`. */
-    function readonlyUrlEvent(path: string, headers: Record<string, string>) {
-      const event = { req: new Request(`http://localhost${path}`, { headers }) } as HTTPEvent;
-      const url = new URL(event.req.url);
-      return Object.defineProperty(event, "url", { get: () => url, enumerable: true });
+    function readHeaders(event: HTTPEvent) {
+      return {
+        ua: event.req.headers.get("user-agent"),
+        auth: event.req.headers.get("authorization"),
+        cookie: event.req.headers.get("cookie"),
+      };
     }
+    const narrowed = { ua: null, auth: null, cookie: null };
+    const original = { ua: "UA-1", auth: "Bearer alice", cookie: "sid=s1" };
 
-    it("serves a read-only `req` uncached instead of keying past the credentials", async () => {
-      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    it("keeps its request on a MISS and a HIT while the handler sees the narrowed one", async () => {
+      const seen: unknown[] = [];
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        (event) => {
+          seen.push(readHeaders(event));
+          return new Response("ok");
+        },
+        { maxAge: 10 },
+      );
+
+      const miss = makeEvent(path, { headers });
+      const missReq = miss.req;
+      expect(((await handler(miss)) as Response).headers.get("x-cache")).toBe("MISS");
+      expect(miss.req).toBe(missReq);
+      expect(readHeaders(miss)).toEqual(original);
+
+      const hit = makeEvent(path, { headers });
+      const hitReq = hit.req;
+      expect(((await handler(hit)) as Response).headers.get("x-cache")).toBe("HIT");
+      expect(hit.req).toBe(hitReq);
+
+      expect(seen).toEqual([narrowed]);
+    });
+
+    it("keeps its URL when the query is filtered", async () => {
+      const seen: string[] = [];
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        (event) => {
+          seen.push(event.url!.search);
+          return new Response("ok");
+        },
+        { maxAge: 10, allowQuery: ["page"] },
+      );
+
+      const req = new Request(`http://localhost${path}?page=2&token=abc`, { headers });
+      const url = new URL(req.url);
+      const event: HTTPEvent = { req, url };
+      await handler(event);
+
+      expect(seen).toEqual(["?page=2"]);
+      expect(event.req).toBe(req);
+      expect(event.url).toBe(url);
+      expect(event.url!.search).toBe("?page=2&token=abc");
+    });
+
+    it("keeps its request when the handler throws", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        () => {
+          throw new Error("boom");
+        },
+        { maxAge: 10 },
+      );
+
+      const event = makeEvent(path, { headers });
+      const req = event.req;
+      await expect(handler(event)).rejects.toThrow("boom");
+      expect(event.req).toBe(req);
+    });
+
+    it("keeps its request while a background SWR refresh runs the handler", async () => {
+      const seen: unknown[] = [];
+      const background: Promise<unknown>[] = [];
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let calls = 0;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        async (event) => {
+          if (++calls > 1) {
+            await gate;
+          }
+          seen.push(readHeaders(event));
+          return new Response(`v${calls}`);
+        },
+        {
+          maxAge: 0.02,
+          swr: true,
+          staleMaxAge: 10,
+          waitUntil: (promise) => background.push(promise),
+        },
+      );
+
+      await handler(makeEvent(path, { headers }));
+      await new Promise((r) => setTimeout(r, 30));
+
+      const event = makeEvent(path, { headers });
+      const req = event.req;
+      const stale = (await handler(event)) as Response;
+      expect(stale.headers.get("x-cache")).toBe("STALE");
+      expect(event.req).toBe(req);
+
+      // The refresh reads the request after the stale response went out, and must still
+      // see only what the key covers.
+      release();
+      while (background.length > 0) {
+        await Promise.allSettled(background.splice(0));
+      }
+      expect(seen).toEqual([narrowed, narrowed]);
+      expect(event.req).toBe(req);
+    });
+
+    it("leaves a coalesced follower's request untouched", async () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let calls = 0;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        async () => {
+          calls++;
+          await gate;
+          return new Response("ok");
+        },
+        { maxAge: 10 },
+      );
+
+      const leader = makeEvent(path, { headers });
+      const follower = makeEvent(path, { headers });
+      const [leaderReq, followerReq] = [leader.req, follower.req];
+      const pending = Promise.all([handler(leader), handler(follower)]);
+      release();
+      await pending;
+
+      expect(calls).toBe(1);
+      expect(leader.req).toBe(leaderReq);
+      expect(follower.req).toBe(followerReq);
+    });
+
+    it("runs prototype getters against the narrowed request", async () => {
+      // An H3Event-style class: `headers` and `path` are getters over `this.req`/`this.url`.
+      class FrameworkEvent {
+        constructor(
+          public req: Request,
+          public url: URL,
+        ) {}
+        get headers() {
+          return this.req.headers;
+        }
+        get path() {
+          return this.url.pathname + this.url.search;
+        }
+      }
+      const seen: unknown[] = [];
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        (event: FrameworkEvent) => {
+          seen.push({ ua: event.headers.get("user-agent"), path: event.path });
+          return new Response("ok");
+        },
+        { maxAge: 10 },
+      );
+
+      const req = new Request(`http://localhost${path}?token=abc`, { headers });
+      const event = new FrameworkEvent(req, new URL(req.url));
+      await handler(event);
+
+      expect(seen).toEqual([{ ua: null, path }]);
+      expect(event.headers.get("user-agent")).toBe("UA-1");
+      expect(event.path).toBe(`${path}?token=abc`);
+    });
+
+    it("narrows an event whose `req` and `url` are getter-only", async () => {
+      const seen: unknown[] = [];
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        (event) => {
+          seen.push({ ...readHeaders(event), search: event.url!.search });
+          return new Response("ok");
+        },
+        { maxAge: 10, allowQuery: ["page"] },
+      );
+
+      const req = new Request(`http://localhost${path}?page=2&token=abc`, { headers });
+      const url = new URL(req.url);
+      const event = Object.defineProperties({} as HTTPEvent, {
+        req: { get: () => req, enumerable: true },
+        url: { get: () => url, enumerable: true },
+      });
+      const res = (await handler(event)) as Response;
+
+      expect(res.headers.get("x-cache")).toBe("MISS");
+      expect(seen).toEqual([{ ...narrowed, search: "?page=2" }]);
+      expect(event.req).toBe(req);
+    });
+
+    // Narrowing that cannot be applied must fail closed: served exactly as an explicit
+    // bypass, never run against the original request and stored.
+    it("serves the request uncached when the narrowed request cannot be built", async () => {
+      const onError = vi.fn();
       let callCount = 0;
       const path = uniquePath();
       const handler = defineCachedHandler(
@@ -6750,73 +6939,25 @@ describe("defineCachedHandler", () => {
           callCount++;
           return new Response(event.req.headers.get("authorization") ?? "anonymous");
         },
-        { maxAge: 10 },
+        { maxAge: 10, onError },
       );
 
-      const headers = { authorization: "Bearer alice" };
-      const res = (await handler(readonlyReqEvent(path, headers))) as Response;
+      // `Request` refuses a URL with credentials, and the filtered query is rebuilt from it.
+      const req = new Request(`http://localhost${path}?token=abc`, { headers });
+      const res = (await handler({
+        req,
+        url: new URL(`http://user:pass@localhost${path}?token=abc`),
+      })) as Response;
 
-      // The handler still runs and still sees the untouched request, as under a bypass...
       expect(await res.text()).toBe("Bearer alice");
-      // ...but nothing is stored and nothing is advertised to a shared cache.
       expect(res.headers.has("x-cache")).toBe(false);
       expect(res.headers.has("cache-control")).toBe(false);
-      const [getKey] = await handler.resolveKeys(makeEvent(path));
-      expect(await testStorage.get(getKey!)).toBeFalsy();
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0]![0]).toMatchObject({ name: "NarrowRequestError" });
 
-      // Alice's response is not replayed to the next caller, keyed or not.
       const anon = (await handler(makeEvent(path))) as Response;
       expect(await anon.text()).toBe("anonymous");
       expect(callCount).toBe(2);
-
-      expect(errorSpy).toHaveBeenCalledWith("[cache] Bypassing cache.", expect.any(Error));
-      errorSpy.mockRestore();
-    });
-
-    it("restores the request when only `url` is read-only (never narrows partially)", async () => {
-      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-      let callCount = 0;
-      const seen: Array<{ cookie: string | null; url: string }> = [];
-      const path = uniquePath();
-      const handler = defineCachedHandler(
-        (event) => {
-          callCount++;
-          seen.push({
-            cookie: event.req.headers.get("cookie"),
-            url: (event.url ?? new URL(event.req.url)).search,
-          });
-          return new Response("ok");
-        },
-        { maxAge: 10, allowQuery: ["page"] },
-      );
-
-      const headers = { cookie: "sid=secret" };
-      const res = (await handler(
-        readonlyUrlEvent(`${path}?page=2&token=abc`, headers),
-      )) as Response;
-
-      // `event.req` was swapped before the `url` assignment threw, so it is put back: the
-      // handler must not see a half-narrowed event where the two disagree.
-      expect(seen).toEqual([{ cookie: "sid=secret", url: "?page=2&token=abc" }]);
-      expect(res.headers.has("x-cache")).toBe(false);
-      expect(callCount).toBe(1);
-
-      // Nothing was stored under the query-narrowed key.
-      await handler(makeEvent(`${path}?page=2&token=abc`));
-      expect(callCount).toBe(2);
-
-      errorSpy.mockRestore();
-    });
-
-    it("reports the failure through `onError` when one is set", async () => {
-      const onError = vi.fn();
-      const path = uniquePath();
-      const handler = defineCachedHandler(() => new Response("ok"), { maxAge: 10, onError });
-
-      await handler(readonlyReqEvent(path, {}));
-
-      expect(onError).toHaveBeenCalledTimes(1);
-      expect(onError.mock.calls[0]![0]).toMatchObject({ name: "NarrowRequestError" });
     });
   });
 
@@ -9374,10 +9515,11 @@ describe("waitUntil survives request narrowing", () => {
   });
 
   it("hands waitUntil to the resolver bound to the original request", async () => {
-    let seenInHandler: unknown;
+    let seenInHandler!: HTTPEvent;
     const handler = defineCachedHandler(
       (event: HTTPEvent) => {
-        seenInHandler = event.req.waitUntil;
+        seenInHandler = event;
+        event.req.waitUntil!(Promise.resolve("handler"));
         return new Response("ok");
       },
       { maxAge: 10, name: "wuBound" },
@@ -9387,9 +9529,8 @@ describe("waitUntil survives request narrowing", () => {
     await handler(event);
 
     // The resolver ran against the narrowed request (cookie stripped) and still saw waitUntil.
-    expect(event.req).not.toBe(req);
-    expect(typeof seenInHandler).toBe("function");
-    expect(event.req.headers.get("cookie")).toBe(null);
+    expect(seenInHandler.req).not.toBe(req);
+    expect(seenInHandler.req.headers.get("cookie")).toBe(null);
 
     // Bound: every call ran with the ORIGINAL request as `this`, so a receiver-dependent
     // implementation still sees the real request. A bare copy would pass the narrowed one.
@@ -9399,7 +9540,7 @@ describe("waitUntil survives request narrowing", () => {
 
     // Still reachable and callable after the handler returned.
     const later = Promise.resolve("later");
-    event.req.waitUntil!(later);
+    seenInHandler.req.waitUntil!(later);
     expect(promises.at(-1)).toBe(later);
     expect(receivers.at(-1)).toBe(req);
   });
@@ -10044,6 +10185,37 @@ describe("streaming responses (opt-in)", () => {
     expect(await hit.text()).toBe("hello world");
     expect(hit.headers.get("x-cache")).toBe("HIT");
     expect(calls).toBe(1);
+  });
+
+  it("keeps the caller's request while the body still reads the narrowed one", async () => {
+    const path = uniquePath();
+    const tasks = backgroundTasks();
+    const encoder = new TextEncoder();
+    const handler = defineCachedHandler(
+      (event) =>
+        new Response(
+          new ReadableStream({
+            // Pulled only once the caller reads, i.e. after `handler` has returned.
+            pull(controller) {
+              controller.enqueue(encoder.encode(event.req.headers.get("user-agent") ?? "none"));
+              controller.close();
+            },
+          }),
+        ),
+      { maxAge: 10, stream: true, waitUntil: tasks.waitUntil },
+    );
+
+    const event = makeEvent(path, { headers: { "user-agent": "UA-1" } });
+    const req = event.req;
+    const streamed = (await handler(event)) as Response;
+    expect(event.req).toBe(req);
+    expect(await streamed.text()).toBe("none");
+    await tasks.settle();
+    expect(event.req).toBe(req);
+
+    const hit = (await handler(makeEvent(path))) as Response;
+    expect(hit.headers.get("x-cache")).toBe("HIT");
+    expect(await hit.text()).toBe("none");
   });
 
   it("stamps the cache status but synthesizes no etag on the streamed response", async () => {
