@@ -3,7 +3,7 @@
 // A handler may read only request data that its cache key covers.
 
 import { resolveSignal } from "../cache.ts";
-import { NarrowRequestError, readOnlyEventError } from "../error.ts";
+import { NarrowRequestError } from "../error.ts";
 import type { HandlerConfig } from "./config.ts";
 import { filterCookie, filterSearch } from "./filters.ts";
 import { cacheableMethods } from "./key.ts";
@@ -25,14 +25,14 @@ export async function resolveBypass<E extends HTTPEvent>(
 
 // Only reachable for a request `resolveBypass` already cleared; the built-in rule is
 // re-checked because it is pure, and rewriting a bypassed request would drop its body.
-// Do not restore mutations because a lazy response body may read the narrowed event later.
-// Throws `NarrowRequestError` when the event cannot be narrowed; never narrows partially.
+// Returns a view inheriting from `event` with its own narrowed `req` (and `url`); never
+// writes `event`. Throws `NarrowRequestError` when the request cannot be rebuilt.
 export function narrowRequest<E extends HTTPEvent>(
   config: HandlerConfig<E>,
   event: HTTPEvent,
-): void {
+): HTTPEvent {
   if (isBypassedMethod(event)) {
-    return;
+    return event;
   }
 
   const { keyHeaderNames, allowedCookieNames, allowedQueryNames } = config;
@@ -75,63 +75,43 @@ export function narrowRequest<E extends HTTPEvent>(
     filteredHeaders.push(["host", _url.host]);
   }
 
-  // Remove query values that the key does not cover. A query-less request needs no
-  // rewrite, which keeps the common case off the URL-replacement path.
-  let _reqUrl = event.req.url;
-  let _rewroteUrl = false;
+  // Remove query values that the key does not cover. A query-less request needs no rewrite.
+  let _filteredUrl: URL | undefined;
   if (allowedQueryNames && _url.search) {
-    const _filteredUrl = new URL(_url);
+    _filteredUrl = new URL(_url);
     _filteredUrl.search = filterSearch(_url, allowedQueryNames);
-    _reqUrl = _filteredUrl.href;
-    _rewroteUrl = true;
   }
 
   const originalReq = event.req;
-  const originalUrl = event.url;
-  let replacedReq = false;
-  let replacedUrl = false;
+  let req: ServerRequest;
   try {
-    const req: ServerRequest = new Request(_reqUrl, {
+    req = new Request(_filteredUrl?.href ?? event.req.url, {
       method: originalReq.method,
       headers: filteredHeaders,
       // The resolution timeout cancels shared work, never the client: one resolution
       // serves every deduplicated waiter. Undefined leaves a signal that never aborts.
       signal: resolveSignal(event),
     });
-    // Preserve adapter runtime context.
-    if ((originalReq as any).runtime) {
-      (req as any).runtime = (originalReq as any).runtime;
-    }
-    if ((originalReq as any).context) {
-      (req as any).context = (originalReq as any).context;
-    }
-    // Bind `waitUntil` because adapters may require the original Request receiver.
-    if (typeof originalReq.waitUntil === "function") {
-      req.waitUntil = originalReq.waitUntil.bind(originalReq);
-    }
-    (event as any).req = req;
-    replacedReq = true;
-    // A silent setter is as unsafe as a throwing one, so read the value back.
-    if (event.req !== req) {
-      throw readOnlyEventError("req");
-    }
-    if (_rewroteUrl && event.url) {
-      const url = new URL(_reqUrl);
-      (event as any).url = url;
-      replacedUrl = true;
-      if (event.url !== url) {
-        throw readOnlyEventError("url");
-      }
-    }
   } catch (error) {
-    // Restore here, unlike the success path: the handler has not run, so no lazy
-    // response body can read the event yet.
-    if (replacedReq) {
-      (event as any).req = originalReq;
-    }
-    if (replacedUrl) {
-      (event as any).url = originalUrl;
-    }
     throw new NarrowRequestError(error);
   }
+  // Preserve adapter runtime context.
+  if ((originalReq as any).runtime) {
+    (req as any).runtime = (originalReq as any).runtime;
+  }
+  if ((originalReq as any).context) {
+    (req as any).context = (originalReq as any).context;
+  }
+  // Bind `waitUntil` because adapters may require the original Request receiver.
+  if (typeof originalReq.waitUntil === "function") {
+    req.waitUntil = originalReq.waitUntil.bind(originalReq);
+  }
+
+  // Define rather than assign: the prototype may expose `req` or `url` as a getter. Its
+  // getters (`headers`, `path`) then read the narrowed values through `this`.
+  const own = { writable: true, enumerable: true, configurable: true };
+  return Object.create(event, {
+    req: { ...own, value: req },
+    ...(_filteredUrl && event.url && { url: { ...own, value: _filteredUrl } }),
+  });
 }
