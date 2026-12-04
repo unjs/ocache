@@ -10191,12 +10191,15 @@ describe("streaming responses (opt-in)", () => {
     const path = uniquePath();
     const tasks = backgroundTasks();
     const encoder = new TextEncoder();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
     const handler = defineCachedHandler(
       (event) =>
         new Response(
           new ReadableStream({
-            // Pulled only once the caller reads, i.e. after `handler` has returned.
-            pull(controller) {
+            // The first pull runs eagerly; the gate holds the read until `handler` returned.
+            async pull(controller) {
+              await gate;
               controller.enqueue(encoder.encode(event.req.headers.get("user-agent") ?? "none"));
               controller.close();
             },
@@ -10209,6 +10212,7 @@ describe("streaming responses (opt-in)", () => {
     const req = event.req;
     const streamed = (await handler(event)) as Response;
     expect(event.req).toBe(req);
+    release();
     expect(await streamed.text()).toBe("none");
     await tasks.settle();
     expect(event.req).toBe(req);
