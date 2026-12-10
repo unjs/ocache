@@ -4293,6 +4293,57 @@ describe("defineCachedHandler", () => {
       expect(await r2.text()).toBe("v1");
       expect(r2.headers.get("x-cache")).toBe("STALE");
     });
+
+    it("stores a proxy-revalidate response with a TTL of maxAge (per-entry staleMaxAge: 0)", async () => {
+      let callCount = 0;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        () => {
+          callCount++;
+          return new Response(`v${callCount}`, {
+            headers: { "cache-control": "public, max-age=60, proxy-revalidate" },
+          });
+        },
+        { maxAge: 10, swr: true, staleMaxAge: 600, name: "proxy-revalidate-store" },
+      );
+
+      expect(await ((await handler(makeEvent(path))) as Response).text()).toBe("v1");
+      const r2 = (await handler(makeEvent(path))) as Response;
+
+      // `proxy-revalidate` constrains stale serving for a shared cache, which ocache is.
+      expect(await r2.text()).toBe("v1");
+      expect(callCount).toBe(1);
+      expect(r2.headers.get("x-cache")).toBe("HIT");
+
+      const keys = await handler.resolveKeys(makeEvent(path));
+      expect(((await testStorage.get(keys[0]!)) as any).staleMaxAge).toBe(0);
+    });
+
+    it("never serves a stale proxy-revalidate entry, revalidating in the foreground", async () => {
+      let callCount = 0;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        async () => {
+          callCount++;
+          // Slow enough that a stale serve would win if the entry kept its SWR window.
+          await new Promise((r) => setTimeout(r, 5));
+          return new Response(`v${callCount}`, {
+            headers: { "cache-control": "public, max-age=60, proxy-revalidate" },
+          });
+        },
+        { maxAge: 0.02, swr: true, staleMaxAge: 10, name: "proxy-revalidate-stale" },
+      );
+
+      expect(await ((await handler(makeEvent(path))) as Response).text()).toBe("v1");
+
+      // Past maxAge but well inside the configured 10s stale window.
+      await new Promise((r) => setTimeout(r, 30));
+      const r2 = (await handler(makeEvent(path))) as Response;
+
+      expect(callCount).toBe(2);
+      expect(await r2.text()).toBe("v2");
+      expect(r2.headers.get("x-cache")).not.toBe("STALE");
+    });
   });
 
   it("does not cache responses rejected by shouldCache", async () => {

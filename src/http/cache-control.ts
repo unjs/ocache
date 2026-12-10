@@ -37,12 +37,20 @@ export function cacheControlForbidsReuse(cacheControl: unknown): boolean {
   return shared !== undefined && shared <= 0;
 }
 
-/** Returns whether stale reuse requires revalidation. */
+/**
+ * Returns whether stale reuse requires revalidation.
+ *
+ * `proxy-revalidate` has the same effect as `must-revalidate` here because ocache is a
+ * shared cache (RFC 9111 section 5.2.2.8), which is exactly the audience that directive
+ * addresses.
+ */
 export function requiresRevalidation(cacheControl: unknown): boolean {
   if (typeof cacheControl !== "string" || !cacheControl) {
     return false;
   }
-  return cacheControlDirectives(cacheControl).some(([name]) => name === "must-revalidate");
+  return cacheControlDirectives(cacheControl).some(
+    ([name]) => name === "must-revalidate" || name === "proxy-revalidate",
+  );
 }
 
 /** Parses directives, including quoted values that contain commas. */
