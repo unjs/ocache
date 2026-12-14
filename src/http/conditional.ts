@@ -32,12 +32,42 @@ export function defaultHandleCacheHeaders(_event: HTTPEvent, conditions: CacheCo
   }
 
   if (ifModifiedSince && conditions.modifiedTime) {
-    if (new Date(ifModifiedSince) >= conditions.modifiedTime) {
+    const since = parseHTTPDate(ifModifiedSince.trim());
+    if (since !== undefined && since >= conditions.modifiedTime.getTime()) {
       return true;
     }
   }
 
   return false;
+}
+
+const HTTP_MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec";
+const HTTP_TIME = String.raw`\d{2}:\d{2}:\d{2}`;
+const HTTP_DATE_FORMATS = [
+  new RegExp(String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?:${HTTP_MONTHS}) \d{4} ${HTTP_TIME} GMT$`),
+  new RegExp(
+    String.raw`^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?<day>\d{2})-(?:${HTTP_MONTHS})-\d{2} ${HTTP_TIME} GMT$`,
+  ),
+  new RegExp(String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:${HTTP_MONTHS}) (?<day>[ \d]\d) ${HTTP_TIME} \d{4}$`),
+];
+
+/**
+ * Parses only the three HTTP-date formats of RFC 9110 section 5.6.7.
+ * `Date` alone accepts far more (e.g. `2099`), and RFC 9110 section 13.1.3
+ * requires an invalid `If-Modified-Since` to be ignored.
+ */
+function parseHTTPDate(value: string): number | undefined {
+  const match = HTTP_DATE_FORMATS.map((format) => format.exec(value)).find(Boolean);
+  if (!match) {
+    return undefined;
+  }
+  // asctime has no zone designator but is always UTC.
+  const time = Date.parse(value.endsWith(" GMT") ? value : `${value} GMT`);
+  // Reject impossible calendar dates such as `31 Feb`, which `Date.parse` rolls over.
+  if (Number.isNaN(time) || new Date(time).getUTCDate() !== Number(match.groups!.day)) {
+    return undefined;
+  }
+  return time;
 }
 
 /**
