@@ -1988,6 +1988,26 @@ describe("synthesized Cache-Control lifetimes", () => {
     return first.headers.get("cache-control");
   }
 
+  it("does not synthesize s-maxage on allowAuthorization routes", async () => {
+    // RFC 9111 §3.5: s-maxage explicitly permits a shared cache to store a response to an
+    // authorized request, so swr must not synthesize it when credentials are allowed.
+    // Private caches still get max-age.
+    const handler = defineCachedHandler(() => new Response("ok"), {
+      maxAge: 300,
+      swr: true,
+      allowAuthorization: true,
+    });
+    const res = (await handler({
+      req: new Request("http://localhost" + uniquePath(), {
+        headers: { authorization: "Bearer token" },
+      }),
+    })) as Response;
+    expect(res.headers.get("cache-control")).toContain("max-age=300");
+    expect(res.headers.get("cache-control")).not.toContain("s-maxage");
+    // Without allowAuthorization, swr still advertises s-maxage.
+    expect(await advertised({ maxAge: 300, swr: true })).toContain("s-maxage=300");
+  });
+
   it("advertises the maxAge a getMaxAge hook returned as a number", async () => {
     // The static option said an hour; the hook says two seconds and ocache expires its own
     // entry on the two. Downstream used to be told the hour regardless.
