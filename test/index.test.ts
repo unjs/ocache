@@ -9036,6 +9036,56 @@ describe("defineCachedHandler", () => {
     });
   }
 
+  // unjs/ocache#128: a returned error is the same failure as a thrown one.
+  for (const [status, kept] of [
+    [500, true],
+    [503, true],
+    [429, true],
+    [408, true],
+    [404, false],
+    [410, false],
+  ] as const) {
+    it(`${kept ? "keeps" : "evicts"} the stale response when a refresh returns a ${status}`, async () => {
+      let failing = false;
+      let callCount = 0;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        () => {
+          callCount++;
+          return failing ? new Response("down", { status }) : new Response("page");
+        },
+        { maxAge: 60, swr: true },
+      );
+      const read = async () => ((await handler(makeEvent(path))) as Response).text();
+
+      expect(await read()).toBe("page");
+      const [key] = await handler.resolveKeys(makeEvent(path));
+
+      failing = true;
+      await handler.expire(makeEvent(path));
+      expect(await read()).toBe("page");
+      if (kept) {
+        // Each later read still gets the page and retries the refresh.
+        for (let i = 3; i <= 4; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+          expect(await read()).toBe("page");
+          expect(callCount).toBe(i);
+        }
+        failing = false;
+        await new Promise((r) => setTimeout(r, 10));
+        await read();
+        await vi.waitFor(async () => {
+          expect(await testStorage.get(key!)).not.toHaveProperty("stale", true);
+        });
+      } else {
+        await vi.waitFor(async () => {
+          expect(await testStorage.get(key!)).toBeFalsy();
+        });
+        expect(await read()).toBe("down");
+      }
+    });
+  }
+
   for (const status of [404, 500]) {
     it(`returns a ${status} to the caller but neither stores nor advertises it`, async () => {
       let callCount = 0;

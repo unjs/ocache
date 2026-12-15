@@ -23,13 +23,14 @@ const DEFAULT_MAX_RESOLVE_TIME = 30;
 type ResolvedCacheEntry<T> = CacheEntry<T> & { value: T; status: CacheStatus };
 
 // Whether a failed background SWR refresh keeps the stale entry. Unset keeps it for every
-// error; the handler path evicts for failures that mean the resource is gone. A symbol (not
-// re-exported) so no caller option can set it.
+// error; the handler path evicts for failures that mean the resource is gone. Also asked about a
+// value `validate` rejects, where unset evicts. A symbol (not re-exported) so no caller option
+// can set it.
 export const kKeepStale: unique symbol = Symbol("keepStale");
 
 /** Options only `defineCachedHandler` passes; not part of the public `CacheOptions`. */
 export interface InternalCacheOptions {
-  [kKeepStale]?: (error: unknown) => boolean;
+  [kKeepStale]?: (errorOrValue: unknown) => boolean;
 }
 
 type PendingResolution<T> = {
@@ -399,7 +400,10 @@ export function defineCachedFunction<T, ArgsT extends unknown[] = any[]>(
             trackWrite(key, promise);
             waitUntil(promise);
             landing = promise;
-          } else if (hitIndex >= 0) {
+          } else if (
+            hitIndex >= 0 &&
+            !(status === "stale" && (opts as InternalCacheOptions)[kKeepStale]?.(entry.value))
+          ) {
             // Remove an old entry when its replacement cannot be stored.
             const evictPromise = evictFromStorage(getStorage(), key, bases, group, name).catch(
               (error) => {

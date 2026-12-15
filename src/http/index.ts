@@ -78,9 +78,9 @@ function defaultToResponse(value: unknown): Response {
 
 /**
  * Keeps a stale response only through a transient failure: no HTTP status (outage, timeout),
- * a 5xx, or a 408/429. Any other thrown 4xx, such as h3's `createError({ status: 404 })`,
- * says the resource is gone (nitro#4060). The cache's own errors report a refresh it can
- * never store.
+ * a 5xx, or a 408/429, thrown or returned. Any other 4xx, such as h3's
+ * `createError({ status: 404 })`, says the resource is gone (nitro#4060). The cache's own
+ * errors report a refresh it can never store.
  */
 function keepStale(error: unknown): boolean {
   if (
