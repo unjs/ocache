@@ -206,7 +206,14 @@ function buildHeaders<E extends HTTPEvent>(
     if (maxAge != null) {
       // Send `max-age` for private caches and `s-maxage` for shared-cache authorization.
       cacheControl.push(`max-age=${maxAge}`);
-      if (opts.swr) {
+      // RFC 9111 §3.5: s-maxage explicitly permits a shared cache to store a
+        // response to an authorized request. When credentials are allowed/varied,
+        // synthesizing it under swr would grant that unlock by accident, so omit
+        // it; handlers can still set their own Cache-Control to opt in.
+        const variesAuthorization = varyHeaderNames.some(
+          (name) => name === "authorization" || name === "proxy-authorization",
+        );
+        if (opts.swr && !variesAuthorization) {
         cacheControl.push(`s-maxage=${maxAge}`);
       }
     }
