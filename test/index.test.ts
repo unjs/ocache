@@ -6230,6 +6230,30 @@ describe("defineCachedHandler", () => {
     expect(follower.headers.get("server-timing")).toBeNull();
   });
 
+  it("hands a follower of an opted-out response the Server-Timing of its own run", async () => {
+    const path = uniquePath();
+    let callCount = 0;
+    const handler = defineCachedHandler(
+      async () => {
+        const n = ++callCount;
+        await new Promise((r) => setTimeout(r, 10));
+        return new Response("ok", {
+          headers: { "cache-control": "private", "server-timing": `db;dur=${n}` },
+        });
+      },
+      { maxAge: 10 },
+    );
+
+    const [leader, follower] = (await Promise.all([
+      handler(makeEvent(path)),
+      handler(makeEvent(path)),
+    ])) as [Response, Response];
+
+    expect(callCount).toBe(2);
+    expect(leader.headers.get("server-timing")).toBe("db;dur=1");
+    expect(follower.headers.get("server-timing")).toBe("db;dur=2");
+  });
+
   it("does not add a background refresh's Server-Timing to the stale response", async () => {
     let callCount = 0;
     const path = uniquePath();

@@ -19,7 +19,12 @@ import { deserializeEntry, serializeResponse } from "./entry.ts";
 import { cacheableMethods, methodKey, resolveKey } from "./key.ts";
 import { isBypassedMethod, narrowRequest, resolveBypass } from "./request.ts";
 import { closeStreamChannel, openStreamChannel } from "./stream.ts";
-import { forbidsSharedCaching, isCacheableStatus, serverTimingHeader, validateEntry } from "./validate.ts";
+import {
+  forbidsSharedCaching,
+  isCacheableStatus,
+  serverTimingHeader,
+  validateEntry,
+} from "./validate.ts";
 
 import type { InternalCacheOptions } from "../cache.ts";
 import type { HandlerCall } from "./entry.ts";
