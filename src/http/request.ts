@@ -25,8 +25,8 @@ export async function resolveBypass<E extends HTTPEvent>(
 
 // Only reachable for a request `resolveBypass` already cleared; the built-in rule is
 // re-checked because it is pure, and rewriting a bypassed request would drop its body.
-// Returns a view inheriting from `event` with its own narrowed `req` (and `url`); never
-// writes `event`. Throws `NarrowRequestError` when the request cannot be rebuilt.
+// Returns a shallow copy of `event` with its own narrowed `req` (and `url`); never
+// writes `event`. Throws `NarrowRequestError` when the view cannot be built.
 export function narrowRequest<E extends HTTPEvent>(
   config: HandlerConfig<E>,
   event: HTTPEvent,
@@ -83,35 +83,37 @@ export function narrowRequest<E extends HTTPEvent>(
   }
 
   const originalReq = event.req;
-  let req: ServerRequest;
+  let view: HTTPEvent;
   try {
-    req = new Request(_filteredUrl?.href ?? event.req.url, {
+    const req: ServerRequest = new Request(_filteredUrl?.href ?? event.req.url, {
       method: originalReq.method,
       headers: filteredHeaders,
       // The resolution timeout cancels shared work, never the client: one resolution
       // serves every deduplicated waiter. Undefined leaves a signal that never aborts.
       signal: resolveSignal(event),
     });
+    // Preserve adapter runtime context.
+    if ((originalReq as any).runtime) {
+      (req as any).runtime = (originalReq as any).runtime;
+    }
+    if ((originalReq as any).context) {
+      (req as any).context = (originalReq as any).context;
+    }
+    // Bind `waitUntil` because adapters may require the original Request receiver.
+    if (typeof originalReq.waitUntil === "function") {
+      req.waitUntil = originalReq.waitUntil.bind(originalReq);
+    }
+
+    // A copy, not `Object.create(event)`: a prototype per MISS deoptimizes. Define, since a
+    // prototype `req`/`url` getter may have no setter. See `.agents/http/request.md`.
+    view = Object.assign(Object.create(Object.getPrototypeOf(event)), event);
+    const own = { writable: true, enumerable: true, configurable: true };
+    Object.defineProperty(view, "req", { ...own, value: req });
+    if (_filteredUrl && event.url) {
+      Object.defineProperty(view, "url", { ...own, value: _filteredUrl });
+    }
   } catch (error) {
     throw new NarrowRequestError(error);
   }
-  // Preserve adapter runtime context.
-  if ((originalReq as any).runtime) {
-    (req as any).runtime = (originalReq as any).runtime;
-  }
-  if ((originalReq as any).context) {
-    (req as any).context = (originalReq as any).context;
-  }
-  // Bind `waitUntil` because adapters may require the original Request receiver.
-  if (typeof originalReq.waitUntil === "function") {
-    req.waitUntil = originalReq.waitUntil.bind(originalReq);
-  }
-
-  // Define rather than assign: the prototype may expose `req` or `url` as a getter. Its
-  // getters (`headers`, `path`) then read the narrowed values through `this`.
-  const own = { writable: true, enumerable: true, configurable: true };
-  return Object.create(event, {
-    req: { ...own, value: req },
-    ...(_filteredUrl && event.url && { url: { ...own, value: _filteredUrl } }),
-  });
+  return view;
 }

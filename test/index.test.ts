@@ -7501,6 +7501,33 @@ describe("defineCachedHandler", () => {
       expect(event.path).toBe(`${path}?token=abc`);
     });
 
+    it("hands the handler a copy that shares the class and the caller's objects", async () => {
+      class FrameworkEvent {
+        context = { user: "alice" };
+        constructor(public req: Request) {}
+      }
+      let view!: FrameworkEvent;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        (event: FrameworkEvent) => {
+          view = event;
+          event.context.user = "bob";
+          return new Response("ok");
+        },
+        { maxAge: 10 },
+      );
+
+      const event = new FrameworkEvent(new Request(`http://localhost${path}`, { headers }));
+      await handler(event);
+
+      expect(view).not.toBe(event);
+      expect(view).toBeInstanceOf(FrameworkEvent);
+      // Never inherit from the caller's event: a prototype per MISS deoptimizes.
+      expect(Object.getPrototypeOf(view)).toBe(FrameworkEvent.prototype);
+      expect(view.context).toBe(event.context);
+      expect(event.context.user).toBe("bob");
+    });
+
     it("narrows an event whose `req` and `url` are getter-only", async () => {
       const seen: unknown[] = [];
       const path = uniquePath();
