@@ -42,13 +42,18 @@ export function defaultHandleCacheHeaders(_event: HTTPEvent, conditions: CacheCo
 }
 
 const HTTP_MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec";
-const HTTP_TIME = String.raw`\d{2}:\d{2}:\d{2}`;
+// `Date.parse` truncates an out-of-range second (`:99` -> `:00`); `60` is a leap second.
+const HTTP_TIME = String.raw`\d{2}:\d{2}:(?:[0-5]\d|60)`;
 const HTTP_DATE_FORMATS = [
-  new RegExp(String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?:${HTTP_MONTHS}) \d{4} ${HTTP_TIME} GMT$`),
+  new RegExp(
+    String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>\d{2}) (?:${HTTP_MONTHS}) \d{4} ${HTTP_TIME} GMT$`,
+  ),
   new RegExp(
     String.raw`^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (?<day>\d{2})-(?:${HTTP_MONTHS})-\d{2} ${HTTP_TIME} GMT$`,
   ),
-  new RegExp(String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:${HTTP_MONTHS}) (?<day>[ \d]\d) ${HTTP_TIME} \d{4}$`),
+  new RegExp(
+    String.raw`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:${HTTP_MONTHS}) (?<day>[ \d]\d) ${HTTP_TIME} \d{4}$`,
+  ),
 ];
 
 /**

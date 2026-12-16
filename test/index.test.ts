@@ -5032,6 +5032,40 @@ describe("defineCachedHandler", () => {
     expect(res.status).toBe(200);
   });
 
+  it("ignores if-modified-since values that are not HTTP-dates", async () => {
+    const path = uniquePath();
+    const handler = defineCachedHandler(
+      () =>
+        new Response("body", {
+          headers: { "last-modified": new Date("2020-01-01").toUTCString() },
+        }),
+      { maxAge: 10 },
+    );
+    await handler(makeEvent(path));
+
+    const status = async (value: string) =>
+      ((await handler(makeEvent(path, { headers: { "if-modified-since": value } }))) as Response)
+        .status;
+
+    // The three RFC 9110 formats, all in the future.
+    expect(await status("Thu, 31 Dec 2099 23:59:59 GMT")).toBe(304);
+    expect(await status("Thursday, 31-Dec-49 23:59:59 GMT")).toBe(304);
+    expect(await status("Thu Dec 31 23:59:59 2099")).toBe(304);
+    expect(await status("Thu, 31 Dec 2099 23:59:60 GMT")).toBe(304);
+
+    // `Date` accepts all of these; an HTTP-date parser must not.
+    for (const value of [
+      "2099",
+      "2099-01-01",
+      "January 1, 2099",
+      "Thu, 01 Jan 2099 00:00:00 +0100",
+      "Tue, 31 Feb 2099 00:00:00 GMT",
+      "Thu, 31 Dec 2099 23:59:99 GMT",
+    ]) {
+      expect(await status(value), value).toBe(200);
+    }
+  });
+
   it("does not fall back to if-modified-since when if-none-match misses", async () => {
     const path = uniquePath();
     const handler = defineCachedHandler(
