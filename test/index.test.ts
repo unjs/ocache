@@ -7561,6 +7561,166 @@ describe("defineCachedHandler", () => {
     expect(res.headers.get("vary")!.toLowerCase()).toBe("authorization, proxy-authorization");
   });
 
+  // RFC 9111 §3.5: a shared cache may reuse a response to a request with `Authorization` only
+  // when the response carries `s-maxage`, `public` or `must-revalidate`. The synthesized
+  // `s-maxage` would lift that bar for a CDN that ignores `Vary: authorization`, so it is
+  // left out when the filling request carried a credential the key covers.
+  describe("synthesized s-maxage and Authorization", () => {
+    const authed = (path: string, value = "Bearer alice", headers?: Record<string, string>) =>
+      makeEvent(path, { headers: { authorization: value, ...headers } });
+
+    it("omits s-maxage on a credentialed MISS and on its HIT", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        allowAuthorization: true,
+      });
+
+      const miss = (await handler(authed(path))) as Response;
+      const hit = (await handler(authed(path))) as Response;
+
+      expect(miss.headers.get("x-cache")).toBe("MISS");
+      expect(miss.headers.get("cache-control")).toBe("max-age=60");
+      expect(hit.headers.get("x-cache")).toBe("HIT");
+      expect(hit.headers.get("cache-control")).toBe("max-age=60");
+    });
+
+    it("keeps today's header for an anonymous request on the same route", async () => {
+      // Per request, not per route: Vercel needs `s-maxage` to cache a function response.
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        allowAuthorization: true,
+      });
+
+      const credentialed = (await handler(authed(path))) as Response;
+      const anon = (await handler(makeEvent(path))) as Response;
+
+      expect(credentialed.headers.get("cache-control")).toBe("max-age=60");
+      expect(anon.headers.get("cache-control")).toBe("max-age=60, s-maxage=60");
+    });
+
+    it("keeps stale-while-revalidate", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        staleMaxAge: 120,
+        allowAuthorization: true,
+      });
+
+      const res = (await handler(authed(path))) as Response;
+      expect(res.headers.get("cache-control")).toBe("max-age=60, stale-while-revalidate=120");
+    });
+
+    it("treats varies: ['authorization'] like allowAuthorization", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        varies: ["authorization"],
+      });
+
+      const res = (await handler(authed(path))) as Response;
+      expect(res.headers.get("cache-control")).toBe("max-age=60");
+      expect(res.headers.get("vary")).toBe("authorization");
+    });
+
+    it("keeps s-maxage on a route that does not key the credential", async () => {
+      // Narrowing removed the token, so the response could not depend on it.
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), { maxAge: 60, swr: true });
+
+      const res = (await handler(authed(path))) as Response;
+      expect(res.headers.get("cache-control")).toBe("max-age=60, s-maxage=60");
+    });
+
+    it("keeps s-maxage when only Proxy-Authorization is sent", async () => {
+      // §3.5 names only `Authorization`.
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        allowAuthorization: true,
+      });
+
+      const res = (await handler(
+        makeEvent(path, { headers: { "proxy-authorization": "Basic zzz" } }),
+      )) as Response;
+      expect(res.headers.get("cache-control")).toBe("max-age=60, s-maxage=60");
+    });
+
+    it("omits s-maxage for an empty Authorization value", async () => {
+      // An empty header is still present, and keys apart from an absent one.
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        allowAuthorization: true,
+      });
+
+      const empty = (await handler(authed(path, ""))) as Response;
+      const anon = (await handler(makeEvent(path))) as Response;
+
+      expect(empty.headers.get("cache-control")).toBe("max-age=60");
+      expect(anon.headers.get("x-cache")).toBe("MISS");
+      expect(anon.headers.get("cache-control")).toBe("max-age=60, s-maxage=60");
+    });
+
+    it("leaves a handler-set s-maxage untouched", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        () => new Response("ok", { headers: { "cache-control": "public, s-maxage=600" } }),
+        { maxAge: 60, swr: true, allowAuthorization: true },
+      );
+
+      const res = (await handler(authed(path))) as Response;
+      expect(res.headers.get("cache-control")).toBe("public, s-maxage=600");
+    });
+
+    it("omits s-maxage from a background SWR refresh of a credentialed entry", async () => {
+      let callCount = 0;
+      const path = uniquePath();
+      const handler = defineCachedHandler(
+        () => {
+          callCount++;
+          return new Response(`v${callCount}`);
+        },
+        { maxAge: 0.05, swr: true, allowAuthorization: true },
+      );
+
+      await handler(authed(path));
+      await new Promise((r) => setTimeout(r, 80));
+      const stale = (await handler(authed(path))) as Response;
+      expect(stale.headers.get("x-cache")).toBe("STALE");
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(callCount).toBe(2);
+      const refreshed = (await handler(authed(path))) as Response;
+      expect(refreshed.headers.get("x-cache")).toBe("HIT");
+      expect(await refreshed.text()).toBe("v2");
+      expect(refreshed.headers.get("cache-control")).toBe("max-age=0.05");
+    });
+
+    it("echoes the credentialed header on a 304", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(() => new Response("ok"), {
+        maxAge: 60,
+        swr: true,
+        allowAuthorization: true,
+      });
+
+      const first = (await handler(authed(path))) as Response;
+      const etag = first.headers.get("etag")!;
+      const res = (await handler(authed(path, undefined, { "if-none-match": etag }))) as Response;
+
+      expect(res.status).toBe(304);
+      expect(res.headers.get("cache-control")).toBe("max-age=60");
+    });
+  });
+
   it("lets the handler read varied headers and stores one rendering per value", async () => {
     let callCount = 0;
     const path = uniquePath();
@@ -10739,6 +10899,32 @@ describe("streaming responses (opt-in)", () => {
     // The stored entry carries the validator every later hit is served with.
     const hit = (await handler(makeEvent(path))) as Response;
     expect(hit.headers.get("etag")).toMatch(/^W\/"/);
+  });
+
+  it("omits s-maxage on a credentialed streamed fill and its stored entry", async () => {
+    const path = uniquePath();
+    const origin = controlledStream();
+    const tasks = backgroundTasks();
+    const handler = defineCachedHandler(() => new Response(origin.stream), {
+      maxAge: 10,
+      swr: true,
+      allowAuthorization: true,
+      stream: true,
+      waitUntil: tasks.waitUntil,
+    });
+    const authed = () => makeEvent(path, { headers: { authorization: "Bearer alice" } });
+
+    const streamed = (await handler(authed())) as Response;
+    expect(streamed.headers.get("cache-control")).toBe("max-age=10");
+
+    origin.push("body");
+    origin.close();
+    await streamed.text();
+    await tasks.settle();
+
+    const hit = (await handler(authed())) as Response;
+    expect(hit.headers.get("x-cache")).toBe("HIT");
+    expect(hit.headers.get("cache-control")).toBe("max-age=10");
   });
 
   it("keeps a handler's own etag on the streamed response", async () => {
