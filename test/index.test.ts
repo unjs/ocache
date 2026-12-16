@@ -4340,6 +4340,7 @@ describe("defineCachedHandler", () => {
           body: await res.text(),
           cacheControl: res.headers.get("cache-control"),
           xCache: res.headers.get("x-cache"),
+          etag: res.headers.get("etag"),
         })),
       );
     }
@@ -4405,8 +4406,8 @@ describe("defineCachedHandler", () => {
       expect(results.map((r) => r.body)).toEqual(users.map((user) => `for ${user}`));
       expect(results.every((r) => r.cacheControl === "private")).toBe(true);
       expect(stats.calls).toBe(4);
-      // Only the leader streamed: it is the one response registered as an outliving fill.
-      expect(fills).toHaveLength(1);
+      // Only the leader streamed: a streamed response carries no synthesized etag.
+      expect(results.map((r) => r.etag === null)).toEqual([true, false, false, false]);
     });
 
     it("never hands an opted-out SWR refresh to a request that joins it", async () => {
@@ -9763,7 +9764,7 @@ describe("waitUntil survives request narrowing", () => {
     return { event: { req } as HTTPEvent, req, promises, receivers, seenCookies };
   }
 
-  it("registers exactly one waitUntil call for the cache write on a MISS", async () => {
+  it("registers the MISS resolution and its cache write, and nothing else", async () => {
     let calls = 0;
     const handler = defineCachedHandler(
       () => {
@@ -9777,8 +9778,8 @@ describe("waitUntil survives request narrowing", () => {
     const r1 = (await handler(event)) as Response;
     expect(r1.headers.get("x-cache")).toBe("MISS");
     expect(calls).toBe(1);
-    // The cache write — and nothing else — was handed to the runtime.
-    expect(promises).toHaveLength(1);
+    // The resolution (so a disconnect cannot cancel it) and the cache write.
+    expect(promises).toHaveLength(2);
 
     await Promise.all(promises);
     const r2 = (await handler({ req: new Request("http://localhost/wu-miss") })) as Response;
@@ -10752,5 +10753,80 @@ describe("streaming responses (opt-in)", () => {
     // A buffered fill still synthesizes the validator.
     expect(res.headers.get("etag")).toMatch(/^W\/"/);
     await tasks.settle();
+  });
+});
+
+// On Cloudflare Workers (`handle_cross_request_promise_resolution`) a promise settles only in the
+// request that created it; awaiting it from another request after that request ended rejects the
+// await while the promise stays pending. Node cannot produce that, so the takeover itself was
+// verified against workerd (see `.agents/cache.md`); these hold the Node-observable side.
+describe("workerd: leader's request ends mid-resolution", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it.each([
+    "upstream 502",
+    // Detection is by settlement, never by message: a resolver that fails with this is a failure.
+    "This promise was created by a request that has since ended, so it can never settle.",
+  ])("shares a settled failure without retrying it: %s", async (message) => {
+    const failing = deferred<string>();
+    const resolver = vi.fn(() => failing.promise);
+    const fn = defineCachedFunction(resolver, {
+      maxAge: 10,
+      name: "orphanShared",
+      getKey: () => "k",
+    });
+
+    const leader = fn();
+    const followers = [fn(), fn()];
+    failing.reject(new Error(message));
+
+    await expect(leader).rejects.toThrow(message);
+    for (const follower of followers) {
+      await expect(follower).rejects.toThrow(message);
+    }
+    expect(resolver).toHaveBeenCalledOnce();
+  });
+
+  it("hands a miss to waitUntil before it settles, so a disconnect cannot cancel it", async () => {
+    const upstream = deferred<string>();
+    const registered: Promise<unknown>[] = [];
+    const fn = defineCachedFunction(() => upstream.promise, {
+      maxAge: 10,
+      name: "orphanMissOwned",
+      getKey: () => "k",
+      waitUntil: (p) => registered.push(p),
+    });
+
+    const call = fn();
+    await vi.waitFor(() => expect(registered).toHaveLength(1));
+    upstream.resolve("fresh");
+
+    expect(await call).toBe("fresh");
+  });
+
+  it("a miss handed to waitUntil does not leave an unhandled rejection", async () => {
+    const registered: Promise<unknown>[] = [];
+    const fn = defineCachedFunction(
+      () => {
+        throw new Error("boom");
+      },
+      {
+        maxAge: 10,
+        name: "orphanMissReject",
+        getKey: () => "k",
+        waitUntil: (p) => registered.push(p),
+      },
+    );
+
+    await expect(fn()).rejects.toThrow("boom");
+    await expect(Promise.all(registered)).resolves.toBeDefined();
   });
 });

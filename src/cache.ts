@@ -38,6 +38,8 @@ type PendingResolution<T> = {
   fenced?: boolean;
   /** Set while a settled resolution waits for its write to land: when it stops holding the key. */
   holdUntil?: number;
+  /** Set once `promise` settles. An await that rejects before then was cut off by its host. */
+  settled?: boolean;
 };
 
 // A purge must reach the in-flight resolutions of the instance it targets.
@@ -298,11 +300,17 @@ export function defineCachedFunction<T, ArgsT extends unknown[] = any[]>(
           return { value: normalizeBinary(stored) as T, maxAge, staleMaxAge };
         })();
         // Reject all waiters on timeout and prevent a late result from reaching storage.
-        current = {
+        const slot: PendingResolution<T> = {
           promise: maxResolveTime
             ? withDeadline(resolution, maxResolveTime, controller)
             : resolution,
         };
+        // Attached before any waiter, so it runs before their reactions to a real settlement.
+        const settle = () => {
+          slot.settled = true;
+        };
+        slot.promise.then(settle, settle);
+        current = slot;
         pending.set(key, current);
       }
 
@@ -310,6 +318,12 @@ export function defineCachedFunction<T, ArgsT extends unknown[] = any[]>(
       try {
         resolved = await current.promise;
       } catch (error) {
+        // The host rejected this await, not the resolution: the leader's request ended first
+        // (workerd). Take the key over. See `.agents/cache.md`.
+        if (isPending && !current.settled) {
+          releasePending(key, current);
+          return resolveEntry();
+        }
         // Treat a timeout like any other failed resolution.
         if (!isPending) {
           releasePending(key, current);
@@ -418,6 +432,10 @@ export function defineCachedFunction<T, ArgsT extends unknown[] = any[]>(
     const _resolvePromise = expired ? resolveEntry() : Promise.resolve();
 
     if (entry.value === undefined) {
+      if (expired) {
+        // Owned as well as awaited: a disconnect must not cancel work that followers share.
+        waitUntil(_resolvePromise.catch(() => {}));
+      }
       await _resolvePromise;
     } else if (expired) {
       waitUntil(_resolvePromise);
