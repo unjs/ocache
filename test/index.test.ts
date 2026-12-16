@@ -6189,6 +6189,124 @@ describe("defineCachedHandler", () => {
     expect(m1.headers.getSetCookie()).toEqual([]);
   });
 
+  describe("Server-Timing", () => {
+    const timing = (res: unknown) => (res as Response).headers.get("server-timing");
+    const cacheStatus = (res: unknown) => (res as Response).headers.get("x-cache");
+    /** Answers its n-th run with `v<n>` and `server-timing: <metric>;dur=<n>`. */
+    function counted(metric = "db", headers?: Record<string, string>) {
+      let n = 0;
+      return () => {
+        n++;
+        return new Response(`v${n}`, {
+          headers: { ...headers, "server-timing": `${metric};dur=${n}` },
+        });
+      };
+    }
+
+    it("reaches only the request that ran the handler", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(counted(), { maxAge: 10 });
+
+      const [leader, follower] = await Promise.all([
+        handler(makeEvent(path)),
+        handler(makeEvent(path)),
+      ]);
+      const hit = await handler(makeEvent(path));
+
+      expect(timing(leader)).toBe("db;dur=1");
+      expect(timing(follower)).toBeNull();
+      expect(cacheStatus(hit)).toBe("HIT");
+      expect(timing(hit)).toBeNull();
+    });
+
+    it("gives a follower of an opted-out response its own run's value", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(counted("db", { "cache-control": "private" }), {
+        maxAge: 10,
+      });
+
+      const [leader, follower] = await Promise.all([
+        handler(makeEvent(path)),
+        handler(makeEvent(path)),
+      ]);
+
+      expect(timing(leader)).toBe("db;dur=1");
+      expect(timing(follower)).toBe("db;dur=2");
+    });
+
+    it("keeps each handler's own value when two cached handlers share one event", async () => {
+      const a = defineCachedHandler(counted("a"), { maxAge: 10, name: "a" });
+      const b = defineCachedHandler(counted("b"), { maxAge: 10, name: "b" });
+
+      const event = makeEvent(uniquePath());
+      const [ra, rb] = await Promise.all([a(event), b(event)]);
+
+      expect(timing(ra)).toBe("a;dur=1");
+      expect(timing(rb)).toBe("b;dur=1");
+    });
+
+    it("never hands a background refresh's value to the stale response", async () => {
+      const path = uniquePath();
+      const handler = defineCachedHandler(counted(), { maxAge: 10, swr: true });
+      await handler(makeEvent(path));
+      await handler.expire(makeEvent(path));
+
+      const stale = await handler(makeEvent(path));
+
+      expect(cacheStatus(stale)).toBe("STALE");
+      expect(timing(stale)).toBeNull();
+    });
+
+    it("is never sent on a 304, stored or headersOnly", async () => {
+      const respond = () =>
+        new Response("ok", { headers: { etag: '"v1"', "server-timing": "db;dur=1" } });
+      const conditional = { headers: { "if-none-match": '"v1"' } };
+      const stored = defineCachedHandler(respond, { maxAge: 10 });
+      const headersOnly = defineCachedHandler(respond, { maxAge: 10, headersOnly: true });
+      const path = uniquePath();
+
+      for (const res of [
+        await stored(makeEvent(path, conditional)),
+        await stored(makeEvent(path, conditional)),
+        await headersOnly(makeEvent(uniquePath(), conditional)),
+      ]) {
+        expect((res as Response).status).toBe(304);
+        expect(timing(res)).toBeNull();
+      }
+    });
+
+    it("refuses a stored entry carrying it and stores the replacement without it", async () => {
+      // Written by ocache <= 0.3.2, possibly by an older process sharing the backend.
+      const path = uniquePath();
+      const handler = defineCachedHandler(counted(), { maxAge: 10, swr: false });
+      await handler(makeEvent(path));
+      const [key] = await handler.resolveKeys(makeEvent(path));
+      const stored = (await testStorage.get(key!)) as {
+        value: { headers: Record<string, string> };
+      };
+      stored.value.headers["server-timing"] = "db;dur=187";
+      await testStorage.set(key!, stored);
+
+      const rendered = await handler(makeEvent(path));
+      const hit = await handler(makeEvent(path));
+
+      expect(timing(rendered)).toBe("db;dur=2");
+      expect(cacheStatus(hit)).toBe("HIT");
+      expect(timing(hit)).toBeNull();
+      expect(await (hit as Response).text()).toBe("v2");
+    });
+
+    it("calls shouldInvalidateCache with the event alone", async () => {
+      const shouldInvalidateCache = vi.fn((_event: HTTPEvent) => false);
+      const handler = defineCachedHandler(counted(), { maxAge: 10, shouldInvalidateCache });
+
+      const event = makeEvent(uniquePath());
+      await handler(event);
+
+      expect(shouldInvalidateCache.mock.calls).toEqual([[event]]);
+    });
+  });
+
   it("never replays an allowlisted Set-Cookie to a later caller (h3#1524 audit, #15c)", async () => {
     // The session-fixation repro. The handler mints a session id on every call and
     // `sid` is allowlisted, so it used to be stored on the entry: the first visitor
@@ -10441,6 +10559,27 @@ describe("streaming responses (opt-in)", () => {
     const { value } = await reader.read();
     return new TextDecoder().decode(value);
   }
+
+  it("keeps Server-Timing on the streamed response only", async () => {
+    const path = uniquePath();
+    const origin = controlledStream();
+    const tasks = backgroundTasks();
+    const handler = defineCachedHandler(
+      () => new Response(origin.stream, { headers: { "server-timing": "db;dur=1" } }),
+      { maxAge: 10, stream: true, waitUntil: tasks.waitUntil },
+    );
+
+    const streamed = (await handler(makeEvent(path))) as Response;
+    expect(streamed.headers.get("server-timing")).toBe("db;dur=1");
+    origin.push("ok");
+    origin.close();
+    expect(await streamed.text()).toBe("ok");
+    await tasks.settle();
+
+    const hit = (await handler(makeEvent(path))) as Response;
+    expect(hit.headers.get("x-cache")).toBe("HIT");
+    expect(hit.headers.get("server-timing")).toBeNull();
+  });
 
   it("returns the response before the handler's body ends", async () => {
     const path = uniquePath();
