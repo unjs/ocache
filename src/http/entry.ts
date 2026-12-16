@@ -66,7 +66,7 @@ export async function serializeResponse<E extends HTTPEvent>(
     }
   }
 
-  return buildEntry(config, entry, res, await readBody(res, limit, event), storage);
+  return buildEntry(config, entry, res, await readBody(res, limit, event), storage, event);
 }
 
 // Build the stored entry from the complete body.
@@ -76,6 +76,7 @@ function buildEntry<E extends HTTPEvent>(
   res: Response,
   bytes: Uint8Array,
   storage: StorageOption | undefined,
+  event: HTTPEvent,
 ): ResponseCacheEntry {
   // Use byte validity, not Content-Type, to preserve binary data in JSON storage.
   const text = decodeUtf8(bytes);
@@ -93,7 +94,7 @@ function buildEntry<E extends HTTPEvent>(
       ? `W/"b${hashBytes(bytes)}"`
       : `W/"${hash(text)}"`
     : undefined;
-  const headers = buildHeaders(config, entry, res, etag);
+  const headers = buildHeaders(config, entry, res, etag, event);
   // Never replay request metrics to deduplicated or later callers. A streamed response keeps
   // them: its headers are never stored.
   headers.delete(serverTimingHeader);
@@ -131,7 +132,7 @@ async function streamBody<E extends HTTPEvent>(
   // The synthesized validator digests a body that does not exist yet, so a streamed response
   // carries no `etag` unless the handler set one. Every later hit is served from the stored
   // entry, which does. `transform` never runs for this caller, so stamp the status here.
-  const headers = buildHeaders(config, entry, res, undefined);
+  const headers = buildHeaders(config, entry, res, undefined, event);
   if (config.statusHeader) {
     headers.set(config.statusHeader, status.toUpperCase());
   }
@@ -179,7 +180,7 @@ async function streamBody<E extends HTTPEvent>(
     // The caller already has the whole body, so this error carries no passthrough response.
     throw new ResponseTooLargeError(limit!, event);
   }
-  return buildEntry(config, entry, res, concatChunks(chunks, size), storage);
+  return buildEntry(config, entry, res, concatChunks(chunks, size), storage, event);
 }
 
 // Synthesize the stored and served headers. The etag is absent for a body still being read
@@ -189,6 +190,7 @@ function buildHeaders<E extends HTTPEvent>(
   entry: CacheEntry<Response>,
   res: Response,
   etag: string | undefined,
+  event: HTTPEvent,
 ): Headers {
   const { opts, varyHeaderNames } = config;
 
@@ -217,9 +219,11 @@ function buildHeaders<E extends HTTPEvent>(
 
     const cacheControl = [];
     if (maxAge != null) {
-      // Send `max-age` for private caches and `s-maxage` for shared-cache authorization.
       cacheControl.push(`max-age=${maxAge}`);
-      if (opts.swr) {
+      // `s-maxage` lets a shared cache reuse a response to a credentialed request (RFC 9111
+      // §3.5), so it is left out for one. The narrowed request has `authorization` only when
+      // the key covers it.
+      if (opts.swr && !event.req.headers.has("authorization")) {
         cacheControl.push(`s-maxage=${maxAge}`);
       }
     }

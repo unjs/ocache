@@ -321,6 +321,7 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    * Defaults to `false`, which strips these credentials from cacheable requests.
    * Enabled responses are shared by callers with the same credential value.
    * Bypass caching when responses must not be shared.
+   * An entry filled by a request with Authorization gets no synthesized `s-maxage`.
    */
   allowAuthorization?: boolean;
 
