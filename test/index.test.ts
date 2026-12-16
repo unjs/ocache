@@ -4340,6 +4340,7 @@ describe("defineCachedHandler", () => {
           body: await res.text(),
           cacheControl: res.headers.get("cache-control"),
           xCache: res.headers.get("x-cache"),
+          etag: res.headers.get("etag"),
         })),
       );
     }
@@ -4405,8 +4406,8 @@ describe("defineCachedHandler", () => {
       expect(results.map((r) => r.body)).toEqual(users.map((user) => `for ${user}`));
       expect(results.every((r) => r.cacheControl === "private")).toBe(true);
       expect(stats.calls).toBe(4);
-      // Only the leader streamed: it is the one response registered as an outliving fill.
-      expect(fills).toHaveLength(1);
+      // Only the leader streamed: a streamed response carries no synthesized etag.
+      expect(results.map((r) => r.etag === null)).toEqual([true, false, false, false]);
     });
 
     it("never hands an opted-out SWR refresh to a request that joins it", async () => {
@@ -10690,14 +10691,10 @@ describe("streaming responses (opt-in)", () => {
 });
 
 // On Cloudflare Workers (`handle_cross_request_promise_resolution`) a promise settles only in the
-// request that created it; awaiting it from another request after that request ended rejects
-// with this error. Node has no such rule, so the rejection is simulated.
+// request that created it; awaiting it from another request after that request ended rejects the
+// await while the promise stays pending. Node cannot produce that, so the takeover itself was
+// verified against workerd (see `.agents/cache.md`); these hold the Node-observable side.
 describe("workerd: leader's request ends mid-resolution", () => {
-  const orphaned = () =>
-    new Error(
-      "This promise was created by a request that has since ended, so it can never settle.",
-    );
-
   function deferred<T>() {
     let resolve!: (value: T) => void;
     let reject!: (error: unknown) => void;
@@ -10708,64 +10705,27 @@ describe("workerd: leader's request ends mid-resolution", () => {
     return { promise, resolve, reject };
   }
 
-  it("a follower takes the key over instead of failing", async () => {
-    const dead = deferred<string>();
-    const resolver = vi.fn().mockReturnValueOnce(dead.promise).mockResolvedValue("retaken");
-    const fn = defineCachedFunction(resolver, {
-      maxAge: 10,
-      name: "orphanTakeover",
-      getKey: () => "k",
-    });
-
-    const leader = fn();
-    const follower = fn();
-    dead.reject(orphaned());
-
-    await expect(follower).resolves.toBe("retaken");
-    await expect(leader).rejects.toThrow("since ended");
-    expect(resolver).toHaveBeenCalledTimes(2);
-    // The takeover wrote the entry: the key is not left pointing at the dead resolution.
-    expect(await fn()).toBe("retaken");
-    expect(resolver).toHaveBeenCalledTimes(2);
-  });
-
-  it("followers of the same dead resolution share one takeover", async () => {
-    const dead = deferred<string>();
-    const retry = deferred<string>();
-    const resolver = vi.fn().mockReturnValueOnce(dead.promise).mockReturnValueOnce(retry.promise);
+  it.each([
+    "upstream 502",
+    // Detection is by settlement, never by message: a resolver that fails with this is a failure.
+    "This promise was created by a request that has since ended, so it can never settle.",
+  ])("shares a settled failure without retrying it: %s", async (message) => {
+    const failing = deferred<string>();
+    const resolver = vi.fn(() => failing.promise);
     const fn = defineCachedFunction(resolver, {
       maxAge: 10,
       name: "orphanShared",
       getKey: () => "k",
     });
 
-    // Its rejection lands while the test waits for the retry, so observe it now.
-    const leader = fn().catch((error: Error) => error.message);
-    const followers = [fn(), fn(), fn()];
-    dead.reject(orphaned());
-    await vi.waitFor(() => expect(resolver).toHaveBeenCalledTimes(2));
-    retry.resolve("retaken");
-
-    expect(await Promise.all(followers)).toEqual(["retaken", "retaken", "retaken"]);
-    expect(await leader).toContain("since ended");
-    expect(resolver).toHaveBeenCalledTimes(2);
-  });
-
-  it("shares any other failure without retrying it", async () => {
-    const failing = deferred<string>();
-    const resolver = vi.fn(() => failing.promise);
-    const fn = defineCachedFunction(resolver, {
-      maxAge: 10,
-      name: "orphanOther",
-      getKey: () => "k",
-    });
-
     const leader = fn();
-    const follower = fn();
-    failing.reject(new Error("upstream 502"));
+    const followers = [fn(), fn()];
+    failing.reject(new Error(message));
 
-    await expect(leader).rejects.toThrow("upstream 502");
-    await expect(follower).rejects.toThrow("upstream 502");
+    await expect(leader).rejects.toThrow(message);
+    for (const follower of followers) {
+      await expect(follower).rejects.toThrow(message);
+    }
     expect(resolver).toHaveBeenCalledOnce();
   });
 
