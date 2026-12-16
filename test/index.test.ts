@@ -9,6 +9,7 @@ import {
   createMemoryStorage,
   type StorageInterface,
   type HTTPEvent,
+  type CachedEventHandlerOptions,
 } from "../src/index.ts";
 
 // There is no global storage any more: every cached function/handler owns its own memory
@@ -4365,9 +4366,8 @@ describe("defineCachedHandler", () => {
         expect(results.map((r) => r.cacheControl)).toEqual(
           users.map(() => headers["cache-control"] ?? null),
         );
-        // The leader is the cached MISS. Each waiter ran the handler for itself, live and
-        // unstored, with nothing synthesized.
-        expect(results.map((r) => r.xCache)).toEqual(["MISS", null, null, null]);
+        // Each request, leader or waiter, is served by its own handler run.
+        expect(results.map((r) => r.xCache)).toEqual(users.map(() => "MISS"));
         // Once each, side by side after the leader: no waiter rejoins a shared resolution.
         expect(stats.calls).toBe(4);
         expect(stats.maxActive).toBe(3);
@@ -4571,6 +4571,110 @@ describe("defineCachedHandler", () => {
       expect(res.status).toBe(304);
       expect(res.headers.get("cache-control")).toBe("no-store");
       expect(handleCacheHeaders).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["maxAge: 0", { maxAge: 0 }],
+      ["getMaxAge: () => 0", { maxAge: 60, getMaxAge: () => 0 }],
+    ] as [string, CachedEventHandlerOptions<UserEvent>][])(
+      "still runs the handler once for %s, whose max-age=0 is synthesized",
+      async (_, options) => {
+        const { stats, handler } = perUser(() => undefined);
+        const handleCacheHeaders = vi.fn(() => false);
+        const cached = defineCachedHandler(handler, { ...options, handleCacheHeaders });
+
+        const results = await burst(cached, uniquePath(), users);
+
+        expect(stats.calls).toBe(1);
+        expect(results.map((r) => r.cacheControl)).toEqual(users.map(() => "max-age=0"));
+        expect(handleCacheHeaders).toHaveBeenCalledTimes(users.length);
+      },
+    );
+
+    it("narrows a waiter's request and response like the leader's", async () => {
+      const seen: unknown[] = [];
+      const cached = defineCachedHandler(
+        async (event: HTTPEvent) => {
+          seen.push([
+            event.req.headers.get("authorization"),
+            event.req.headers.get("accept-language"),
+            new URL(event.req.url).search,
+          ]);
+          await sleep(10);
+          return new Response("ok", {
+            headers: { "cache-control": "private", "set-cookie": "sid=1" },
+          });
+        },
+        { maxAge: 60, varies: ["accept-language"] },
+      );
+      const path = uniquePath();
+
+      const responses = (await Promise.all(
+        [1, 2, 3].map(() =>
+          cached(
+            makeEvent(`${path}?q=1`, {
+              headers: { authorization: "token", "accept-language": "en" },
+            }),
+          ),
+        ),
+      )) as Response[];
+
+      expect(seen).toEqual([1, 2, 3].map(() => [null, "en", ""]));
+      for (const res of responses) {
+        expect(res.headers.get("vary")).toBe("accept-language");
+        expect(res.headers.get("set-cookie")).toBeNull();
+      }
+    });
+
+    it("answers concurrent matching conditional requests with 304", async () => {
+      const { stats, handler } = perUser(() => ({ "cache-control": "private", etag: '"v1"' }));
+      const cached = defineCachedHandler(handler, { maxAge: 60 });
+
+      const results = await burst(cached, uniquePath(), users, { "if-none-match": '"v1"' });
+
+      expect(results.map((r) => r.status)).toEqual(users.map(() => 304));
+      expect(results.every((r) => r.cacheControl === "private")).toBe(true);
+      expect(stats.calls).toBe(4);
+    });
+
+    it("bounds a waiter's own handler run by maxResolveTime", async () => {
+      let signal: AbortSignal | undefined;
+      const cached = defineCachedHandler(
+        async (event: UserEvent) => {
+          if (event.context.user === "bob") {
+            signal = event.req.signal;
+            await new Promise(() => {});
+          }
+          await sleep(5);
+          return new Response("ok", { headers: { "cache-control": "private" } });
+        },
+        { maxAge: 60, maxResolveTime: 0.05 },
+      );
+      const path = uniquePath();
+
+      const [alice, bob] = await Promise.allSettled([
+        cached(userEvent(path, "alice")),
+        cached(userEvent(path, "bob")),
+      ]);
+
+      expect(alice.status).toBe("fulfilled");
+      expect(bob).toMatchObject({ status: "rejected", reason: { name: "TimeoutError" } });
+      expect(signal!.aborted).toBe(true);
+    });
+
+    it("serves a waiter's own over-limit body live", async () => {
+      const cached = defineCachedHandler(
+        async (event: UserEvent) => {
+          await sleep(5);
+          const body = event.context.user === "bob" ? "b".repeat(100) : "ok";
+          return new Response(body, { headers: { "cache-control": "private" } });
+        },
+        { maxAge: 60, maxBodySize: 10, onError: () => {} },
+      );
+
+      const results = await burst(cached, uniquePath(), ["alice", "bob"]);
+
+      expect(results.map((r) => r.body)).toEqual(["ok", "b".repeat(100)]);
     });
 
     it.each([

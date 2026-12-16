@@ -174,7 +174,8 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     serialize: async (entry, ctx) => {
       const event = ctx.args[0] as HTTPEvent;
       const value = await serializeResponse(config, entry, _opts.storage, event);
-      if (forbidsSharedCaching(value.headers)) {
+      // Read the handler's own headers: a synthesized `max-age=0` is not an opt-out.
+      if (forbidsSharedCaching((entry.value as Response).headers)) {
         producers.set(value, event);
       }
       return value;
@@ -192,12 +193,22 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     integrity: opts.integrity || hash([handler, integrityOpts(opts)]),
   };
 
-  const cachedFn = cachedFunction<Response>(async (event: HTTPEvent) => {
+  const resolver = async (event: HTTPEvent) => {
     narrowRequest(config, event);
 
     const rawValue = await handler(event as E);
     return toResponse(rawValue, event as E);
-  }, _opts);
+  };
+
+  const cachedFn = cachedFunction<Response>(resolver, _opts);
+
+  // Resolves like a miss, but shares and stores nothing: every call has its own key.
+  let unsharedCalls = 0;
+  const unsharedFn = cachedFunction<Response>(resolver, {
+    ..._opts,
+    storage: { get: () => null, set: () => {} },
+    getKey: () => String(unsharedCalls++),
+  });
 
   const cachedHandler: EventHandler<E> = async (event) => {
     // Read the request validators before the handler runs, because narrowing keeps
@@ -274,6 +285,13 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
         }
       }
       response = (await settled)!;
+      const producer = producers.get(response);
+      // An opted-out response answers only its own request. Any other waiter resolves alone.
+      if (producer && producer !== event) {
+        // Nothing reads this channel anymore, so the body must be buffered.
+        closeStreamChannel(event);
+        response = (await unsharedFn(event)) as unknown as ResponseCacheEntry;
+      }
     } catch (error) {
       if (error instanceof ResponseTooLargeError) {
         // Claim before any await: the leader and its followers all see this one error.
@@ -307,13 +325,6 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
       }
     }
 
-    const producer = producers.get(response);
-    // An opted-out response answers only its own request. Any other waiter runs the handler
-    // for itself, as a `ResponseTooLargeError` follower does.
-    if (producer && producer !== event) {
-      return toResponse(await handler(event), event);
-    }
-
     // Only a handler sets `last-modified`, so a stored entry often has none.
     const modifiedTime = response.headers["last-modified"] as string | undefined;
     // A MISS hands back the serialized entry even when `validate` refused to store it, and
@@ -321,7 +332,7 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     if (
       isCacheableStatus(response.status) &&
       // A custom hook may rewrite the response policy, so an opt-out gets the built-in one.
-      (producer ? defaultHandleCacheHeaders : handleCacheHeaders)(event, {
+      (producers.has(response) ? defaultHandleCacheHeaders : handleCacheHeaders)(event, {
         ...requestConditions,
         modifiedTime: modifiedTime ? new Date(modifiedTime) : undefined,
         etag: response.headers.etag as string,
