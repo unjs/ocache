@@ -93,9 +93,15 @@ type SizeName = "raw" | "min" | "minGzip";
 // streaming arm of `http/entry.ts` are reached through a runtime flag, so they stay in the
 // graph of a handler that never sets `stream`. `raw` carries the rest — the option's JSDoc and
 // the comments on the fill/serve split. Same ~5% headroom on all six rows.
+//
+// Re-based again when opted-out responses stopped being shared between concurrent requests:
+// +989 raw, +335 min, +117 gzip neutral (+121 node), for the producer record and the unshared
+// resolution in `http/index.ts`, and `forbidsSharedCaching` reading a live `Headers`. Measured
+// 69_005 / 27_691 / 10_624 neutral and 64_829 / 25_329 / 9_251 node. Same ~5% headroom on all
+// six rows.
 const BUDGETS: Record<Platform, Record<SizeName, number>> = {
-  neutral: { raw: 69_500, min: 27_500, minGzip: 10_800 },
-  node: { raw: 65_000, min: 25_200, minGzip: 9300 },
+  neutral: { raw: 72_500, min: 29_100, minGzip: 11_200 },
+  node: { raw: 68_100, min: 26_600, minGzip: 9750 },
 };
 
 // Absolute so the generated entry can live anywhere and still resolve ocache from source.

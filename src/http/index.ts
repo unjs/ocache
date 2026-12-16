@@ -19,7 +19,7 @@ import { deserializeEntry, serializeResponse } from "./entry.ts";
 import { cacheableMethods, methodKey, resolveKey } from "./key.ts";
 import { isBypassedMethod, narrowRequest, resolveBypass } from "./request.ts";
 import { closeStreamChannel, openStreamChannel } from "./stream.ts";
-import { isCacheableStatus, validateEntry } from "./validate.ts";
+import { forbidsSharedCaching, isCacheableStatus, validateEntry } from "./validate.ts";
 
 import type { InternalCacheOptions } from "../cache.ts";
 import type {
@@ -118,6 +118,10 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
 
   const handleCacheHeaders = opts.handleCacheHeaders || defaultHandleCacheHeaders;
 
+  // Opted-out responses, by the request whose handler run produced them. Nothing stores
+  // one, and no other request that waited on the same resolution may be served it.
+  const producers = new WeakMap<ResponseCacheEntry, HTTPEvent>();
+
   // Stored values use `ResponseCacheEntry`, although the resolver returns Response.
   const _opts: CacheOptions<Response> & InternalCacheOptions = {
     ...opts,
@@ -129,13 +133,18 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
           if (!value) {
             return;
           }
-          return {
+          const clone = {
             ...value,
             headers: {
               ...value.headers,
               [statusHeader]: String(entry.status).toUpperCase(),
             },
           };
+          const producer = producers.get(value);
+          if (producer) {
+            producers.set(clone, producer);
+          }
+          return clone;
         }
       : undefined,
     // `must-revalidate` permits storage but sets the stale window to zero.
@@ -162,8 +171,15 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     // Serialization uses dynamic lifetimes from the complete entry. The storage read
     // that precedes it has already resolved `_opts.storage`, whose declared per-entry
     // ceiling bounds how much of a body may be buffered.
-    serialize: (entry, ctx) =>
-      serializeResponse(config, entry, _opts.storage, ctx.args[0] as HTTPEvent),
+    serialize: async (entry, ctx) => {
+      const event = ctx.args[0] as HTTPEvent;
+      const value = await serializeResponse(config, entry, _opts.storage, event);
+      // Read the handler's own headers: a synthesized `max-age=0` is not an opt-out.
+      if (forbidsSharedCaching((entry.value as Response).headers)) {
+        producers.set(value, event);
+      }
+      return value;
+    },
     // The response body is this entry's payload, whether it is text or bytes. A storage
     // codec moves it outside the metadata; every other backend ignores the declaration.
     payload: "value.body",
@@ -177,12 +193,22 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     integrity: opts.integrity || hash([handler, integrityOpts(opts)]),
   };
 
-  const cachedFn = cachedFunction<Response>(async (event: HTTPEvent) => {
+  const resolver = async (event: HTTPEvent) => {
     narrowRequest(config, event);
 
     const rawValue = await handler(event as E);
     return toResponse(rawValue, event as E);
-  }, _opts);
+  };
+
+  const cachedFn = cachedFunction<Response>(resolver, _opts);
+
+  // Resolves like a miss, but shares and stores nothing: every call has its own key.
+  let unsharedCalls = 0;
+  const unsharedFn = cachedFunction<Response>(resolver, {
+    ..._opts,
+    storage: { get: () => null, set: () => {} },
+    getKey: () => String(unsharedCalls++),
+  });
 
   const cachedHandler: EventHandler<E> = async (event) => {
     // Read the request validators before the handler runs, because narrowing keeps
@@ -198,8 +224,12 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
         return live;
       }
       const lastModified = live.headers.get("last-modified");
+      // A custom hook may rewrite the response policy, so an opt-out gets the built-in one.
+      const decide = forbidsSharedCaching(live.headers)
+        ? defaultHandleCacheHeaders
+        : handleCacheHeaders;
       if (
-        handleCacheHeaders(event, {
+        decide(event, {
           ...requestConditions,
           modifiedTime: lastModified ? new Date(lastModified) : undefined,
           etag: live.headers.get("etag") ?? undefined,
@@ -255,6 +285,13 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
         }
       }
       response = (await settled)!;
+      const producer = producers.get(response);
+      // An opted-out response answers only its own request. Any other waiter resolves alone.
+      if (producer && producer !== event) {
+        // Nothing reads this channel anymore, so the body must be buffered.
+        closeStreamChannel(event);
+        response = (await unsharedFn(event)) as unknown as ResponseCacheEntry;
+      }
     } catch (error) {
       if (error instanceof ResponseTooLargeError) {
         // Claim before any await: the leader and its followers all see this one error.
@@ -294,7 +331,8 @@ export function defineCachedHandler<E extends HTTPEvent = HTTPEvent>(
     // a status outside the allowlist has no representation a 304 could stand in for.
     if (
       isCacheableStatus(response.status) &&
-      handleCacheHeaders(event, {
+      // A custom hook may rewrite the response policy, so an opt-out gets the built-in one.
+      (producers.has(response) ? defaultHandleCacheHeaders : handleCacheHeaders)(event, {
         ...requestConditions,
         modifiedTime: modifiedTime ? new Date(modifiedTime) : undefined,
         etag: response.headers.etag as string,

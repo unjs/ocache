@@ -41,7 +41,20 @@ Parse directives with `cacheControlDirectives`; never use substring matching. Th
 
 `Vary: *` uses the same final predicate (finding 13), but it comes from a different header. `forbidsSharedCaching` must accept the complete serialized header set and call `cacheControlForbidsReuse`. Do not imply that it reads only one header. Keep `hasUnkeyedVary` as a **separate** check in `validateEntry`. Such a response is cacheable in general, but ocache cannot create its key.
 
-These rules control storage only. Concurrent requests still coalesce by cache key. Always key user-specific responses correctly.
+### Who may be served an opt-out
+
+The same predicate also decides who receives the response. Concurrent requests coalesce by cache key, so every waiter was handed whatever the shared resolution produced. A handler that read `event.context.user` and answered `private` therefore served alice's body to bob, even though nothing was stored. Now a response that `forbidsSharedCaching` rejects is served **only to the request whose handler run produced it**:
+
+- `serialize` records the producing event (`ctx.args[0]`) in a per-handler `WeakMap` keyed by the serialized value. `transform` clones that value per caller to stamp the cache-status header, so it copies the record onto the clone. The serve path compares the recorded event with its own event.
+- The predicate reads the **handler's own** headers, before `buildHeaders`. With `maxAge: 0` or `getMaxAge: () => 0`, ocache synthesizes `max-age=0` itself. Reading the serialized headers took that for an opt-out and lost deduplication.
+- Any other waiter resolves through `unsharedFn`: the same resolver and options as `cachedFn`, with a no-op storage and a new key for every call. Nothing is shared or stored, so waiters run in parallel and cannot loop, and each one is a `MISS`. Do not call `handler(event)` directly here. That skipped narrowing, so a waiter's handler read credentials its leader's could not, and it lost the 304 decision, `Vary`, `Set-Cookie` removal and the deadline.
+- Close the stream channel before `unsharedFn`. The race that reads it is already over, so a body published there would be lost.
+- This covers in-flight followers, a follower of a settled slot, a request that misses and joins a background SWR refresh, and `stream: true` followers. A stale caller is served the stored value. If its own refresh settles before its serve path returns, it is served at most that refresh, which is its own handler run. An opt-out writes nothing, so it never sets `holdUntil`.
+- The record is keyed by the value, not decided in `cache.ts`. The opt-out is an HTTP rule, so `defineCachedFunction` stays unchanged. The serve path cannot evaluate the predicate itself, because that would parse `Cache-Control` on every hit.
+
+Only these opt-outs are served per request. Unless the response also opts out, the other `validate` rejections stay shared: an unkeyed `Vary`, an uncacheable status, and `shouldCache`. So does a thrown error. Sharing protects a failing upstream from a burst of handler calls.
+
+This does not partition the key. Waiters still pay the leader's latency before they run their own handler, and a cacheable response on the same key is still shared. Always key user-specific responses correctly.
 
 ### `must-revalidate` is not an opt-out
 
@@ -171,7 +184,9 @@ An existing entry is evicted when its replacement is over the limit, even by a b
 
 ## `304 Not Modified`
 
-Use `if-none-match` and `if-modified-since` to select a 304. `handleCacheHeaders` may replace this decision.
+Use `if-none-match` and `if-modified-since` to select a 304. `handleCacheHeaders` may replace this decision, except for an opt-out.
+
+**An opt-out never reaches a custom `handleCacheHeaders`.** Framework hooks have side effects. h3's hook sets `public, max-age=N, s-maxage=N` on the outgoing response, which replaced the handler's `private` even for a single request. Both the stored path and `headersOnly` use `defaultHandleCacheHeaders` for an opt-out, because it only decides. A matching conditional request still gets its 304, and the handler's `Cache-Control` reaches the client on both 200 and 304.
 
 Read both from `conditions`, never from `event.req`. `readConditions` captures them in `http/index.ts` before `narrowRequest` runs, because narrowing forwards only headers the key covers and no key covers a validator. A custom `handleCacheHeaders` must read `conditions.ifNoneMatch` and `conditions.ifModifiedSince` for the same reason. See `.agents/http/request.md`.
 
