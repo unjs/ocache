@@ -385,7 +385,13 @@ export interface CachedEventHandlerOptions<E extends HTTPEvent = HTTPEvent> exte
    */
   maxBodySize?: number;
 
-  /** Returns `true` to answer matching conditional headers with 304. */
+  /**
+   * Returns `true` to answer matching conditional headers with 304.
+   *
+   * Not called for a response that opts out of shared caching (`private`, `no-store`,
+   * `no-cache`, a zero shared lifetime, or `Vary: *`). The built-in decision answers it,
+   * so the hook cannot change the handler's `Cache-Control`.
+   */
   handleCacheHeaders?: (event: E, conditions: CacheConditions) => boolean;
 
   /**

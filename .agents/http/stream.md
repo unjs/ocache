@@ -45,7 +45,8 @@ returns that status, so `entry.ts` gets the gate and the `x-cache` value from on
 `transform` never runs for a streamed caller, so the status header is stamped in `streamBody`.
 
 Followers never register, so they never stream: they cannot read the leader's one-use stream, and
-they wait for the complete entry exactly as they do today. Serving a follower from the same fill
+they wait for the complete entry exactly as they do today. When that entry opts out of shared
+caching, a follower then runs the handler for itself; see `.agents/http/response.md`. Serving a follower from the same fill
 needs a fan-out buffer keyed by cache key rather than by event, and it is **tracked, open** — the
 chunk array `streamBody` already keeps is the buffer such a design would replay from.
 

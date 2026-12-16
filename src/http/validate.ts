@@ -69,14 +69,20 @@ export async function validateEntry<E extends HTTPEvent>(
  *
  * This includes Cache-Control opt-outs and `Vary: *`.
  * Unkeyed Vary names are a separate key-coverage failure.
+ * Such a response is never stored, and is served only to the request that produced it.
  */
-function forbidsSharedCaching(headers: ResponseCacheEntry["headers"] | undefined): boolean {
+export function forbidsSharedCaching(
+  headers: ResponseCacheEntry["headers"] | Headers | undefined,
+): boolean {
   if (!headers) {
     return false;
   }
-  const vary = headers.vary;
+  // `headersOnly` reads the live response.
+  const read = (name: string) =>
+    headers instanceof Headers ? headers.get(name) : (headers[name] as string | undefined);
+  const vary = read("vary");
   if (typeof vary === "string" && hasVaryWildcard(vary)) {
     return true;
   }
-  return cacheControlForbidsReuse(headers["cache-control"]);
+  return cacheControlForbidsReuse(read("cache-control"));
 }

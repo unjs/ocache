@@ -4295,6 +4295,346 @@ describe("defineCachedHandler", () => {
     });
   });
 
+  // Concurrent requests on one key share one resolution. A response that opts out of shared
+  // caching is never stored, and it must not reach the other waiting requests either: the
+  // handler may have rendered it for its own caller alone.
+  describe("opted-out responses under concurrency", () => {
+    type UserEvent = HTTPEvent & { context: { user: string } };
+
+    function userEvent(path: string, user: string, headers?: Record<string, string>): UserEvent {
+      return { req: new Request(`http://localhost${path}`, { headers }), context: { user } };
+    }
+
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+    /** Renders `event.context.user` after `delay` ms, logging when each run starts and ends. */
+    function perUser(headers: (user: string) => Record<string, string> | undefined, delay = 20) {
+      const stats = { calls: 0, active: 0, maxActive: 0, log: [] as string[] };
+      const handler = async (event: UserEvent) => {
+        const user = event.context.user;
+        stats.calls++;
+        stats.active++;
+        stats.maxActive = Math.max(stats.maxActive, stats.active);
+        stats.log.push(`start ${user}`);
+        await sleep(delay);
+        stats.active--;
+        stats.log.push(`end ${user}`);
+        return new Response(`for ${user}`, { headers: headers(user) });
+      };
+      return { stats, handler };
+    }
+
+    async function burst(
+      cached: (event: UserEvent) => unknown,
+      path: string,
+      users: string[],
+      headers?: Record<string, string>,
+    ) {
+      const responses = (await Promise.all(
+        users.map((user) => cached(userEvent(path, user, headers))),
+      )) as Response[];
+      return Promise.all(
+        responses.map(async (res) => ({
+          status: res.status,
+          body: await res.text(),
+          cacheControl: res.headers.get("cache-control"),
+          xCache: res.headers.get("x-cache"),
+        })),
+      );
+    }
+
+    const users = ["alice", "bob", "carol", "dave"];
+
+    it.each([
+      ["private", { "cache-control": "private" }],
+      ["no-store", { "cache-control": "no-store" }],
+      ["no-cache", { "cache-control": "no-cache" }],
+      ["max-age=0", { "cache-control": "max-age=0" }],
+      ["s-maxage=0", { "cache-control": "public, s-maxage=0, max-age=600" }],
+      ["Vary: *", { vary: "*" }],
+    ] as [string, Record<string, string>][])(
+      "serves a %s response only to the request that produced it",
+      async (_, headers) => {
+        const { stats, handler } = perUser(() => headers);
+        const cached = defineCachedHandler(handler, { maxAge: 60 });
+
+        const results = await burst(cached, uniquePath(), users);
+
+        expect(results.map((r) => r.body)).toEqual(users.map((user) => `for ${user}`));
+        // The handler's own policy reaches every client unchanged.
+        expect(results.map((r) => r.cacheControl)).toEqual(
+          users.map(() => headers["cache-control"] ?? null),
+        );
+        // The leader is the cached MISS. Each waiter ran the handler for itself, live and
+        // unstored, with nothing synthesized.
+        expect(results.map((r) => r.xCache)).toEqual(["MISS", null, null, null]);
+        // Once each, side by side after the leader: no waiter rejoins a shared resolution.
+        expect(stats.calls).toBe(4);
+        expect(stats.maxActive).toBe(3);
+        expect(stats.log.slice(0, 2)).toEqual(["start alice", "end alice"]);
+      },
+    );
+
+    it.each([true, false])(
+      "keeps each request's own response with cacheStatusHeader: %s",
+      async (cacheStatusHeader) => {
+        const { stats, handler } = perUser(() => ({ "cache-control": "private" }));
+        const cached = defineCachedHandler(handler, { maxAge: 60, cacheStatusHeader });
+
+        const results = await burst(cached, uniquePath(), users);
+
+        expect(results.map((r) => r.body)).toEqual(users.map((user) => `for ${user}`));
+        expect(results.every((r) => r.cacheControl === "private")).toBe(true);
+        expect(results[0]!.xCache).toBe(cacheStatusHeader ? "MISS" : null);
+        expect(stats.calls).toBe(4);
+      },
+    );
+
+    it("streams the leader's own response under stream: true; waiters run the handler", async () => {
+      const { stats, handler } = perUser(() => ({ "cache-control": "private" }));
+      const fills: Promise<unknown>[] = [];
+      const cached = defineCachedHandler(handler, {
+        maxAge: 60,
+        stream: true,
+        waitUntil: (promise) => fills.push(promise),
+      });
+
+      const results = await burst(cached, uniquePath(), users);
+      await Promise.all(fills);
+
+      expect(results.map((r) => r.body)).toEqual(users.map((user) => `for ${user}`));
+      expect(results.every((r) => r.cacheControl === "private")).toBe(true);
+      expect(stats.calls).toBe(4);
+      // Only the leader streamed: it is the one response registered as an outliving fill.
+      expect(fills).toHaveLength(1);
+    });
+
+    it("never hands an opted-out SWR refresh to a request that joins it", async () => {
+      let mode: "public" | "private" = "public";
+      const { stats, handler } = perUser(() =>
+        mode === "private" ? { "cache-control": "private" } : undefined,
+      );
+      const path = uniquePath();
+      const cached = defineCachedHandler(handler, { maxAge: 0.02, swr: true, staleMaxAge: 60 });
+
+      expect(await ((await cached(userEvent(path, "anon"))) as Response).text()).toBe("for anon");
+      await sleep(30);
+      mode = "private";
+
+      // alice is served the stored value while her refresh runs behind her.
+      const stale = (await cached(userEvent(path, "alice"))) as Response;
+      expect(stale.headers.get("x-cache")).toBe("STALE");
+      expect(await stale.text()).toBe("for anon");
+
+      // bob finds no usable entry and joins alice's refresh, which turns out private.
+      const [key] = await cached.resolveKeys(userEvent(path, "bob"));
+      await testStorage.set(key!, null);
+      const joined = (await cached(userEvent(path, "bob"))) as Response;
+
+      expect(await joined.text()).toBe("for bob");
+      expect(joined.headers.get("cache-control")).toBe("private");
+      expect(stats.calls).toBe(3);
+      // bob waited for alice's refresh, then ran the handler for himself.
+      expect(stats.log.slice(2)).toEqual(["start alice", "end alice", "start bob", "end bob"]);
+    });
+
+    it("serves a stale request nothing but its own refresh when that refresh settles at once", async () => {
+      let mode: "public" | "private" = "public";
+      // A synchronous handler and no deadline give the refresh the fewest ticks to settle in.
+      const cached = defineCachedHandler(
+        (event: UserEvent) =>
+          new Response(`${mode} for ${event.context.user}`, {
+            headers: mode === "private" ? { "cache-control": "private" } : undefined,
+          }),
+        { maxAge: 0.02, swr: true, staleMaxAge: 60, maxResolveTime: 0 },
+      );
+      const path = uniquePath();
+      await cached(userEvent(path, "anon"));
+      await sleep(30);
+      mode = "private";
+
+      const results = await burst(cached, path, users);
+
+      for (const [i, result] of results.entries()) {
+        expect(["public for anon", `private for ${users[i]}`]).toContain(result.body);
+      }
+      // The stale followers are served the stored value, never the refresh.
+      expect(results.slice(1).map((r) => r.body)).toEqual(
+        users.slice(1).map(() => "public for anon"),
+      );
+    });
+
+    it("holds no slot for an opted-out response, so a later request runs the handler", async () => {
+      // A slow write would hold the slot past the settle; an opted-out response writes nothing.
+      const set = vi.fn(async () => {
+        await sleep(50);
+      });
+      useTestStorage({ get: () => null, set });
+      const late: Promise<unknown>[] = [];
+      const path = uniquePath();
+      const { stats, handler } = perUser(() => ({ "cache-control": "private" }), 5);
+      const cached = defineCachedHandler(
+        async (event: UserEvent) => {
+          const res = await handler(event);
+          // Arrives around the moment the first resolution settles.
+          if (event.context.user === "alice") {
+            late.push(sleep(0).then(() => cached(userEvent(path, "bob"))));
+          }
+          return res;
+        },
+        { maxAge: 60 },
+      );
+
+      const first = (await cached(userEvent(path, "alice"))) as Response;
+      const second = (await late[0]) as Response;
+      const third = (await cached(userEvent(path, "carol"))) as Response;
+
+      expect(await first.text()).toBe("for alice");
+      expect(await second.text()).toBe("for bob");
+      expect(await third.text()).toBe("for carol");
+      expect(stats.calls).toBe(3);
+      expect(set).not.toHaveBeenCalled();
+    });
+
+    it("does not call a custom handleCacheHeaders for an opted-out response", async () => {
+      // Framework hooks have side effects: this one advertises a shared lifetime, as h3's does.
+      const advertised: string[] = [];
+      const handleCacheHeaders = vi.fn((event: UserEvent) => {
+        advertised.push(event.context.user);
+        return false;
+      });
+      let mode: "public" | "private" = "private";
+      const { handler } = perUser(() =>
+        mode === "private" ? { "cache-control": "private" } : undefined,
+      );
+      const cached = defineCachedHandler(handler, { maxAge: 60, handleCacheHeaders });
+
+      const results = await burst(cached, uniquePath(), users);
+      expect(results.every((r) => r.cacheControl === "private")).toBe(true);
+      expect(handleCacheHeaders).not.toHaveBeenCalled();
+
+      // Contrast: a cacheable response still goes through the hook, for every request.
+      mode = "public";
+      await burst(cached, uniquePath(), users);
+      expect(handleCacheHeaders).toHaveBeenCalledTimes(users.length);
+    });
+
+    it("does not call a custom handleCacheHeaders for an opted-out response in headersOnly", async () => {
+      const handleCacheHeaders = vi.fn(() => true);
+      const cached = defineCachedHandler(
+        () => new Response("ok", { headers: { etag: '"v1"', "cache-control": "private" } }),
+        { maxAge: 60, headersOnly: true, handleCacheHeaders },
+      );
+
+      const res = (await cached(makeEvent(uniquePath()))) as Response;
+
+      // The hook would have answered 304 to an unconditional request.
+      expect(res.status).toBe(200);
+      expect(res.headers.get("cache-control")).toBe("private");
+      expect(handleCacheHeaders).not.toHaveBeenCalled();
+    });
+
+    it("still answers a matching conditional request with 304, Cache-Control intact", async () => {
+      const handleCacheHeaders = vi.fn(() => false);
+      const path = uniquePath();
+      const cached = defineCachedHandler(
+        () => new Response("same", { headers: { "cache-control": "private" } }),
+        { maxAge: 60, handleCacheHeaders },
+      );
+
+      const first = (await cached(makeEvent(path))) as Response;
+      const etag = first.headers.get("etag")!;
+      expect(etag).toBeTruthy();
+
+      const conditional = (await cached(
+        makeEvent(path, { headers: { "if-none-match": etag } }),
+      )) as Response;
+
+      // The built-in decision answers it; the custom hook is never consulted.
+      expect(conditional.status).toBe(304);
+      expect(conditional.headers.get("cache-control")).toBe("private");
+      expect(conditional.headers.get("etag")).toBe(etag);
+      expect(handleCacheHeaders).not.toHaveBeenCalled();
+    });
+
+    it("still answers a matching conditional request with 304 in headersOnly", async () => {
+      const handleCacheHeaders = vi.fn(() => false);
+      const cached = defineCachedHandler(
+        () => new Response("ok", { headers: { etag: '"v1"', "cache-control": "no-store" } }),
+        { maxAge: 60, headersOnly: true, handleCacheHeaders },
+      );
+
+      const res = (await cached(
+        makeEvent(uniquePath(), { headers: { "if-none-match": '"v1"' } }),
+      )) as Response;
+
+      expect(res.status).toBe(304);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(handleCacheHeaders).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["a cacheable response", undefined, 200],
+      ["an unkeyed Vary", { vary: "accept-language" }, 200],
+      ["an uncacheable status", undefined, 503],
+      ["a temporary redirect", { location: "/login" }, 302],
+    ] as [string, Record<string, string> | undefined, number][])(
+      "still runs the handler once for %s",
+      async (_, headers, status) => {
+        let calls = 0;
+        const cached = defineCachedHandler(
+          async () => {
+            calls++;
+            await sleep(20);
+            return new Response(status === 302 ? null : `shared ${calls}`, { status, headers });
+          },
+          { maxAge: 60 },
+        );
+
+        const results = await burst(cached, uniquePath(), users);
+
+        expect(calls).toBe(1);
+        expect(results.every((r) => r.status === status)).toBe(true);
+        expect(new Set(results.map((r) => r.body)).size).toBe(1);
+      },
+    );
+
+    it("still runs the handler once when shouldCache rejects the response", async () => {
+      let calls = 0;
+      const cached = defineCachedHandler(
+        async () => {
+          calls++;
+          await sleep(20);
+          return new Response(`shared ${calls}`);
+        },
+        { maxAge: 60, shouldCache: () => false },
+      );
+
+      const results = await burst(cached, uniquePath(), users);
+
+      expect(calls).toBe(1);
+      expect(results.map((r) => r.body)).toEqual(users.map(() => "shared 1"));
+    });
+
+    it("still shares a thrown error between waiting requests", async () => {
+      let calls = 0;
+      const cached = defineCachedHandler(
+        async () => {
+          calls++;
+          await sleep(20);
+          throw new Error("upstream down");
+        },
+        { maxAge: 60 },
+      );
+      const path = uniquePath();
+
+      const results = await Promise.allSettled(users.map((user) => cached(userEvent(path, user))));
+
+      expect(calls).toBe(1);
+      expect(results.every((r) => r.status === "rejected")).toBe(true);
+    });
+  });
+
   it("does not cache responses rejected by shouldCache", async () => {
     let callCount = 0;
     const path = uniquePath();
