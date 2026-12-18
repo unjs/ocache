@@ -99,9 +99,16 @@ type SizeName = "raw" | "min" | "minGzip";
 // resolution in `http/index.ts`, and `forbidsSharedCaching` reading a live `Headers`. Measured
 // 69_005 / 27_691 / 10_624 neutral and 64_829 / 25_329 / 9_251 node. Same ~5% headroom on all
 // six rows.
+//
+// Re-based again at opt-in tracing (`ocache.handler` / `ocache.function`): +1.85 kB raw,
+// +0.70 kB min, +0.27 kB gzip on both platforms (70_767 / 28_789 / 11_151 neutral and 66_591 /
+// 26_424 / 9_724 node became 72_616 / 29_486 / 11_423 and 68_440 / 27_120 / 9_996). Like
+// `stream`, it is reached through a runtime flag, so a handler that never sets `tracing` still
+// carries the channel lookup, the per-call branch in `cachedHandler` and `cachedFn`, and the
+// status plumbing through `transform`. Same ~5% headroom on all six rows.
 const BUDGETS: Record<Platform, Record<SizeName, number>> = {
-  neutral: { raw: 72_500, min: 29_100, minGzip: 11_200 },
-  node: { raw: 68_100, min: 26_600, minGzip: 9750 },
+  neutral: { raw: 76_300, min: 31_000, minGzip: 12_000 },
+  node: { raw: 71_900, min: 28_500, minGzip: 10_500 },
 };
 
 // Absolute so the generated entry can live anywhere and still resolve ocache from source.
