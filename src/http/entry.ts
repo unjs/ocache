@@ -221,9 +221,11 @@ function buildHeaders<E extends HTTPEvent>(
     if (maxAge != null) {
       cacheControl.push(`max-age=${maxAge}`);
       // `s-maxage` lets a shared cache reuse a response to a credentialed request (RFC 9111
-      // §3.5), so it is left out for one. The narrowed request has `authorization` only when
-      // the key covers it.
-      if (opts.swr && !event.req.headers.has("authorization")) {
+      // §3.5), so it is left out for one. Only a keyed `authorization` reaches the handler.
+      if (
+        opts.swr &&
+        !(config.keyHeaderNames.includes("authorization") && event.req.headers.has("authorization"))
+      ) {
         cacheControl.push(`s-maxage=${maxAge}`);
       }
     }
