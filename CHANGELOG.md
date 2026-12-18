@@ -1,6 +1,28 @@
 # Changelog
 
 
+## v0.3.3
+
+[compare changes](https://github.com/unjs/ocache/compare/v0.3.2...v0.3.3)
+
+### 🩹 Fixes
+
+- **http:** Don't share opted-out responses between concurrent requests ([#130](https://github.com/unjs/ocache/pull/130))
+- **handler:** Use the resolution's own status to decide and stamp streamed responses ([#116](https://github.com/unjs/ocache/pull/116))
+- Take over a pending resolution whose request ended on Cloudflare Workers ([#119](https://github.com/unjs/ocache/pull/119))
+- **handler:** Don't store or replay `Server-Timing` ([#109](https://github.com/unjs/ocache/pull/109))
+- Ignore If-Modified-Since values that are not valid HTTP-dates ([#126](https://github.com/unjs/ocache/pull/126))
+- Preserve stale entry when swr refresh returns a 5xx ([#129](https://github.com/unjs/ocache/pull/129))
+- **http:** Omit synthesized s-maxage for credentialed requests ([#131](https://github.com/unjs/ocache/pull/131))
+
+### ❤️ Contributors
+
+- Pi0x <x@pi0.io>
+- IpesicTW <ivan.pesic@tipwin.com>
+- Arpithus ([@arpithus](https://github.com/arpithus))
+- Rihan Arfan ([@RihanArfan](https://github.com/RihanArfan))
+- Rafał Krętkowski <montgomery1944@gmail.com>
+
 ## v0.3.2
 
 [compare changes](https://github.com/unjs/ocache/compare/v0.3.1...v0.3.2)
