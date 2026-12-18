@@ -194,6 +194,35 @@ describe("ocache.handler", () => {
     ]);
   });
 
+  // An opted-out response is never shared, so the follower resolves alone.
+  it.each([undefined, false])(
+    "reports a follower of an opted-out response (`cacheStatusHeader: %s`)",
+    async (cacheStatusHeader) => {
+      const traced = subscribeHandlers();
+      const { open, opened } = gate();
+      let calls = 0;
+      const handler = defineCachedHandler(
+        async () => {
+          const id = ++calls;
+          await opened;
+          return new Response(`run ${id}`, { headers: { "cache-control": "private" } });
+        },
+        { name: "page", maxAge: 60, cacheStatusHeader, tracing: true },
+      );
+
+      const responses = [handler(makeEvent()), handler(makeEvent())] as Promise<Response>[];
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      open();
+      const bodies = await Promise.all(responses.map(async (res) => (await res).text()));
+
+      expect(bodies).toEqual(["run 1", "run 2"]);
+      expect(traced.statuses()).toEqual([
+        ["page", "miss"],
+        ["page", "miss"],
+      ]);
+    },
+  );
+
   it("reports nested handlers on payloads of their own", async () => {
     const traced = subscribeHandlers();
     const inner = defineCachedHandler(() => new Response("inner"), {
